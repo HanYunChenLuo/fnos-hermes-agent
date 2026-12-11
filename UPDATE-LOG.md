@@ -10,6 +10,7 @@
 - 上游 Hermes Agent 升级到 [v1.0.1](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.1)。按版本绑定规则，fnOS 包版本同步为 `1.0.1`。
 - FPK 的 Dashboard 与 TUI 预构建使用上游固定的 Node.js 和 pnpm 版本以及锁文件。
 - 安装与升级使用应用独立的 Python 3.14 虚拟环境。设备缺少该版本时，`uv` 将解释器下载到应用数据目录。更换解释器后若运行时校验失败，恢复原虚拟环境。
+- 安装沿用上游依赖覆盖规则，包括 Hermes 1.0.1 与 `browser-harness` 共用的 Pillow 13。
 
 ---
 
