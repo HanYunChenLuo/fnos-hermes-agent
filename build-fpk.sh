@@ -42,7 +42,15 @@ if [ -z "${FNPACK:-}" ]; then
     mkdir -p "$CACHE_DIR"
     [ -x "$FNPACK" ] || {
         echo "下载 fnpack ${FNPACK_ARCH} ..."
-        curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-1.0.4-${FNPACK_ARCH}" -o "$FNPACK" && chmod +x "$FNPACK"
+        FNPACK_TMP="$(mktemp "${FNPACK}.XXXXXX")"
+        if ! curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 90 \
+            "https://static2.fnnas.com/fnpack/fnpack-1.0.4-${FNPACK_ARCH}" -o "$FNPACK_TMP"; then
+            rm -f "$FNPACK_TMP"
+            echo "FATAL: fnpack 下载失败" >&2
+            exit 1
+        fi
+        chmod +x "$FNPACK_TMP"
+        mv -f "$FNPACK_TMP" "$FNPACK"
     }
 fi
 
@@ -114,7 +122,19 @@ echo "===== [1b] ICON.PNG 兜底 + pyproject 版本注入：0.0.0 占位 → ${H
 # git 只跟踪小写 icon.png 而 manifest 引用 ICON.PNG；大小写不敏感文件系统（darwin/Windows）
 # 两者同文件、-e 判断自动跳过，大小写敏感文件系统（Linux CI）补大写副本
 if [ ! -e "$DST/ICON.PNG" ]; then cp "$DST/icon.png" "$DST/ICON.PNG"; fi
-sed "${SED_I[@]}" "s/^version = \"0.0.0\"/version = \"${HERMES_VER}\"/" "$DST/app/hermes-src/pyproject.toml"
+# PyPI 撤回了 PyAV 18.1.0，使用修复版并保持上游 faster-whisper 所需的 18.x API。
+sed "${SED_I[@]}" \
+    -e "s/^version = \"0.0.0\"/version = \"${HERMES_VER}\"/" \
+    -e 's/"av==18\.1\.0;/"av==18.1.1;/' \
+    "$DST/app/hermes-src/pyproject.toml"
+(
+    cd "$HERMES_SRC_DIR"
+    python3 scripts/write_install_stamp.py \
+        --output "$DST/app/hermes-src/install-stamp.json" \
+        --commit "$(git rev-parse HEAD)" \
+        --base-version "$HERMES_VER" --display-version "$HERMES_VER" \
+        --distance 0 --source build --update-mechanism self
+)
 
 echo ""
 echo "===== [1c] 模式归一化（对齐出厂包实测形态：目录 777 / 文件 666，无 exec 位） ====="
@@ -133,6 +153,7 @@ for req in \
   "$DST/app/hermes-src/hermes_cli/web_dist/index.html" \
   "$DST/app/hermes-src/hermes_cli/web_dist/assets" \
   "$DST/app/hermes-src/ui-tui/dist/entry.js" \
+  "$DST/app/hermes-src/install-stamp.json" \
   "$DST/app/hermes-src/skills" \
   "$DST/app/hermes-src/locales" \
   "$DST/app/hermes-src/optional-skills" ; do
