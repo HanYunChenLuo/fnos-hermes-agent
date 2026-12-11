@@ -55,11 +55,15 @@ if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$H
    || [ ! -f "$HERMES_SRC_DIR/hermes_cli/web_dist/index.html" ] \
    || [ ! -f "$HERMES_SRC_DIR/ui-tui/dist/entry.js" ]; then
     echo "预构建 hermes 前端（web + ui-tui）..."
-    ( cd "$HERMES_SRC_DIR" && export LEFTHOOK=0 \
-        && npm install --workspace web --no-audit --no-fund \
-        && npm install --workspace ui-tui --no-audit --no-fund \
-        && npm run build --workspace web \
-        && npm run build --workspace ui-tui )
+    (
+        cd "$HERMES_SRC_DIR"
+        NODE_VERSION="$(cat .nvmrc)"
+        PNPM_VERSION="$(node -p 'require("./pm/lock.json").packages.pnpm.version')"
+        LEFTHOOK=0 npm exec --yes --package="node@${NODE_VERSION}" --package="pnpm@${PNPM_VERSION}" \
+            --call 'node scripts/build/node-deps.mjs --source "$PWD" --workspace web --workspace ui-tui &&
+                    node scripts/build/web.mjs &&
+                    node scripts/build/tui.mjs' </dev/null
+    )
     printf '%s\n' "$HERMES_TAG" > "$STAMP_FILE"
 else
     echo "前端产物已是 ${HERMES_TAG}（stamp 命中），跳过预构建"
@@ -74,8 +78,7 @@ fi
 
 echo ""
 echo "===== [1] rsync 精简镜像 → ${DST} ====="
-# apps/scripts 可安全排除：0.22.5 中仅 venv_sync/source_build（源码重建流程，fnos 走预构建产物不走）
-# 与注释引用它们；setup.py 的 editable 构建链（build_editable）不依赖这两个目录。
+# fnOS 使用预构建的 Dashboard 和 TUI，裁剪上游桌面应用和前端构建输入。
 if [ "$DST" != "$ROOT" ] && [ -d "$DST" ]; then rm -rf "$DST"; fi
 rsync -a \
   --exclude '.git' \
@@ -84,6 +87,7 @@ rsync -a \
   --exclude '*.fpk' \
   --exclude '*.bak' \
   --exclude 'SIADA.md' \
+  --exclude '/AGENTS.md' \
   --exclude 'WORK-MEMORY.md' \
   --exclude 'init-pack.tgz' \
   --exclude '_restore021' \
@@ -96,6 +100,7 @@ rsync -a \
   --exclude '/app/hermes-src/contributors' \
   --exclude '/app/hermes-src/scripts' \
   --exclude '/app/hermes-src/.dist-*' \
+  --exclude '/app/hermes-src/.cache' \
   --exclude '/app/hermes-src/.fnos-webdist-stamp' \
   "$ROOT"/ "$DST"/
 
@@ -121,17 +126,16 @@ find "$DST" -type f -exec chmod 666 {} +
 
 echo ""
 echo "===== [1d] 运行必需资源断言 ====="
-# 上游 setup.py 说明的运行时资源：locales/skills/optional-mcps/web_dist/tui_dist/plugin manifests + native(FTS5 CJK)
+# v1.0.1 源码树中的运行时资源与预构建产物。
 for req in \
   "$DST/ICON.PNG" \
   "$DST/app/ui/scripts/marked.min.js" \
   "$DST/app/hermes-src/hermes_cli/web_dist/index.html" \
   "$DST/app/hermes-src/hermes_cli/web_dist/assets" \
   "$DST/app/hermes-src/ui-tui/dist/entry.js" \
-  "$DST/app/hermes-src/native" \
   "$DST/app/hermes-src/skills" \
   "$DST/app/hermes-src/locales" \
-  "$DST/app/hermes-src/optional-mcps" ; do
+  "$DST/app/hermes-src/optional-skills" ; do
   [ -e "$req" ] || { echo "FATAL: 运行资源缺失 $req"; exit 1; }
 done
 grep -q "^version = \"${HERMES_VER}\"" "$DST/app/hermes-src/pyproject.toml" || { echo "FATAL: pyproject 版本注入失败"; exit 1; }
