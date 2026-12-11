@@ -133,6 +133,7 @@ if [ ! -f "${APP_DIR}/config/bootstrap/hermes-version.env" ]; then
 fi
 # shellcheck disable=SC1090
 . "${APP_DIR}/config/bootstrap/hermes-version.env"
+. "${APP_DIR}/config/bootstrap/hermes-runtime.sh"
 if [ -z "${HERMES_VERSION}" ]; then
     toast_err "hermes-version.env 中未定义 HERMES_VERSION"
     exit 1
@@ -157,16 +158,11 @@ fi
 
 INSTALLED_VER=$("$UV" pip show --python "${VENV_DIR}/bin/python3" hermes-agent 2>/dev/null | grep -i '^version' | awk '{print $2}' || true)
 
-if [ -n "${INSTALLED_VER}" ] && [ "${INSTALLED_VER}" = "${HERMES_VERSION}" ]; then
-    # 版本匹配，再验证二进制能跑
-    if [ -x "${HERMES}" ] && timeout 10 "${HERMES}" --version >/dev/null 2>&1; then
-        log_msg "hermes OK: ${INSTALLED_VER} (matches target)"
-        trap - ERR
-        log_msg "upgrade_callback finished (no action needed)."
-        exit 0
-    fi
-    log_msg "version matches but binary broken, will reinstall"
-elif [ -n "${INSTALLED_VER}" ] && [ "$(printf '%s\n%s' "${INSTALLED_VER}" "${HERMES_VERSION}" | sort -V | tail -1)" = "${INSTALLED_VER}" ]; then
+if hermes_runtime_matches; then
+    log_msg "Hermes ${HERMES_VERSION} runtime already verified"
+    exit 0
+elif [ -n "${INSTALLED_VER}" ] && [ "${INSTALLED_VER}" != "${HERMES_VERSION}" ] &&
+    [ "$(printf '%s\n%s' "${INSTALLED_VER}" "${HERMES_VERSION}" | sort -V | tail -1)" = "${INSTALLED_VER}" ]; then
     # 本地版本 > 目标版本，不降级
     log_msg "installed ${INSTALLED_VER} > target ${HERMES_VERSION}, skipping (no downgrade)"
     trap - ERR
@@ -178,56 +174,12 @@ else
     log_msg "hermes-agent not found in venv"
 fi
 
-# ---------------------------------------------------------------------------
-# 3. 安装/升级 hermes-agent（uv pip install 覆盖装，不删 venv）
-# ---------------------------------------------------------------------------
-
-# 如果 venv 不存在或损坏，先重建
-if [ ! -d "${VENV_DIR}/bin" ] || [ ! -x "${VENV_DIR}/bin/python3" ]; then
-    if [ -d "${VENV_DIR}" ]; then
-        log_msg ">>> 旧 venv 不可用，正在重建 ..."
-        rm -rf "${VENV_DIR}" 2>/dev/null || true
-    else
-        log_msg ">>> 正在创建 Python 虚拟环境 ..."
-    fi
-    "$UV" venv --python /usr/bin/python3 "${VENV_DIR}" 2>>"${LOG_FILE}"
-    if [ ! -d "${VENV_DIR}/bin" ]; then
-        toast_err "venv 创建失败: $(tail -5 "${LOG_FILE}" 2>/dev/null)"
-        exit 1
-    fi
-    log_msg "venv created"
+if ! install_hermes_runtime; then
+    toast_err "hermes-agent 升级失败: $(tail -5 "${LOG_FILE}" 2>/dev/null)"
+    exit 1
 fi
 
-# 安装/覆盖安装 hermes-agent：优先内置源码 editable 安装，无源码时退回 PyPI wheel
-install_hermes() {
-    if [ -f "${HERMES_SRC}/pyproject.toml" ]; then
-        log_msg ">>> 正在从内置源码 editable 安装 hermes-agent[all]，依赖较多请耐心等待 ..."
-        UV_INDEX_URL="https://mirrors.aliyun.com/pypi/simple/" \
-            "$UV" pip install --no-cache --python "${VENV_DIR}/bin/python3" -e "${HERMES_SRC}[all]" \
-            2>>"${LOG_FILE}" || true
-    else
-        log_msg "WARNING: hermes-src 不存在（${HERMES_SRC}），退回 PyPI wheel 安装 hermes-agent[all]==${HERMES_VERSION}"
-        UV_INDEX_URL="https://mirrors.aliyun.com/pypi/simple/" \
-            "$UV" pip install --no-cache --python "${VENV_DIR}/bin/python3" "hermes-agent[all]==${HERMES_VERSION}" \
-            2>>"${LOG_FILE}" || true
-    fi
-}
-
-install_hermes
-
-# 覆盖安装可能失败 → 清 hermes 相关的 site-packages 再试
-if [ ! -f "${HERMES}" ]; then
-    log_msg ">>> 首次安装失败，清理后重试 ..."
-    rm -rf "${VENV_DIR}"/lib/python*/site-packages/hermes* 2>/dev/null || true
-    install_hermes
-
-    if [ ! -f "${HERMES}" ]; then
-        toast_err "hermes-agent 安装失败: $(tail -5 "${LOG_FILE}" 2>/dev/null)"
-        exit 1
-    fi
-fi
-
-log_msg "hermes binary verified"
+ln -sf "${UV_BIN}/uv" "${VENV_DIR}/bin/uv"
 
 ACTUAL_VER=$("$UV" pip show --python "${VENV_DIR}/bin/python3" hermes-agent 2>/dev/null | grep -i '^version' | awk '{print $2}' || echo "unknown")
 log_msg "hermes upgraded: ${ACTUAL_VER}"
