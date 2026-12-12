@@ -679,6 +679,8 @@ const _whatsappPairings = new Map(); // pairing_id -> {proc, status, qr_payload,
 const _wecomQrCache = new Map();      // scode -> {ts, bot_id, secret}（腾讯 ai/qc 接口扫码结果缓存，3s TTL）
 let _gwRestartTimer = null;            // 网关重启防抖定时器（模块级，handleFetch 内声明会被每请求重置）
 let _gwRestartInProgress = false;      // 网关重启进行中标志（防止并发重启互相杀死对方）
+let _serviceRestartPromise = null;     // /api/restart single-flight，防止并发请求互相 stop/start
+let _serviceRestartAgain = false;      // 重启中收到配置变更时，当前轮结束后再应用一次
 const _qqQrCache = new Map();               // QQ 扫码绑定任务缓存（模块级）
 
 // ─── 定时任务 Webhook 出站投递配置 ──────────────────────────────────────
@@ -1247,6 +1249,7 @@ function _yamlTopBlock(yml, key) {
 
 // 解析所选 provider 在网关 config.yaml providers: 段中的 slug：
 // 优先直接匹配（候选 slug 已定义），其次按 base_url 反查。
+// A 类原生 provider 不需要 providers: 覆盖，直接使用 Hermes registry id。
 // 返回 { slug } 或 null（未定义则无法经网关执行所选模型）。
 function _resolveGatewayProviderSlug(yml, candidates, baseUrl) {
   try {
@@ -1290,9 +1293,13 @@ function applyGatewayModelOverride(hermesProvider, model, baseUrl) {
     if (!gcfg || !gcfg.path) return { ok: false, reason: "config not found" };
     const yml = readFileSync(gcfg.path, "utf8");
     // 解析目标 provider 在网关中的 slug（直匹配或 base_url 反查）
-    const resolved = _resolveGatewayProviderSlug(yml, [hermesProvider], baseUrl);
+    let resolved = _resolveGatewayProviderSlug(yml, [hermesProvider], baseUrl);
     if (!resolved) {
-      log(`[ModelRoute] applyGatewayModelOverride: provider "${hermesProvider}" not defined in gateway config - skip`);
+      const nativeProviderId = Object.entries(PROVIDER_HERMES_IDS).find(([, hid]) => hid === hermesProvider)?.[0] || hermesProvider;
+      if (PROVIDER_CLASSES[nativeProviderId] === "A") resolved = { slug: hermesProvider };
+    }
+    if (!resolved) {
+      log(`[ModelRoute] applyGatewayModelOverride: provider "${hermesProvider}" not configured in gateway or Hermes registry - skip`);
       return { ok: false, reason: "provider not defined" };
     }
     const slug = resolved.slug;
@@ -1754,10 +1761,22 @@ function createSSEParser(onDelta, onDone, onError, onToolEvent, onUsage, onReaso
 }
 
 // ─── 聊天：Gateway 代理 ─────────────────────────────────────────────────────
+function addOpenCodeGoUserAgent(headers, provider) {
+  if (provider?.id === "opencode-go") headers["User-Agent"] = "fnos-hermes-agent/1.0";
+}
+
+function addOpenCodeGoSession(headers, provider, sessionId) {
+  if (provider?.id !== "opencode-go") return;
+  const stableSessionId = String(sessionId || "").trim();
+  if (!stableSessionId) throw new Error("OpenCode Go request requires a conversation session ID");
+  headers["x-opencode-session"] = stableSessionId;
+}
+
 async function fetchGatewayModels(provider) {
   const t0 = Date.now();
   try {
     const headers = {};
+    addOpenCodeGoUserAgent(headers, provider);
     // LOCAL provider 必须用真实 MONITOR_TOKEN
     const isLocal = (provider.base_url === "LOCAL" || provider.id === "hermes");
     if (!isLocal && !provider.base_url) {
@@ -1814,7 +1833,7 @@ function resolveProviderBase(provider) {
   return GATEWAY_API.replace(/\/$/, "");
 }
 
-async function autoTitle(userMsg, provider) {
+async function autoTitle(userMsg, provider, sessionId) {
   // userMsg 可能是字符串、多模态 content 数组，或前端旧版对象 {text, images, files}
   // 这里只取文字部分用于生成标题
   let plainMsg = userMsg;
@@ -1831,8 +1850,13 @@ async function autoTitle(userMsg, provider) {
   provider = provider || getActiveProvider();
   try {
     const providerBase = resolveProviderBase(provider);
+    const isGateway = providerBase === GATEWAY_API.replace(/\/$/, "");
     const apiKey = resolveRealApiKey(provider);
     const headers = { "Content-Type": "application/json" };
+    if (!isGateway) {
+      addOpenCodeGoUserAgent(headers, provider);
+      addOpenCodeGoSession(headers, provider, sessionId);
+    }
     if (apiKey && apiKey !== "none") {
       headers["Authorization"] = `Bearer ${apiKey}`;
     }
@@ -1918,7 +1942,7 @@ function resolveMaxTokens(provider) {
   return provider.max_tokens ?? 4096;
 }
 
-async function chatRequest(provider, message, history, reqSignal) {
+async function chatRequest(provider, message, history, reqSignal, sessionId) {
   const providerBase = resolveProviderBase(provider);
   const isGateway = providerBase === GATEWAY_API.replace(/\/$/, "");
   const apiKey = isGateway ? MONITOR_TOKEN : resolveRealApiKey(provider);
@@ -1936,26 +1960,53 @@ async function chatRequest(provider, message, history, reqSignal) {
   }
 
   const headers = { "Content-Type": "application/json" };
+  if (!isGateway) {
+    addOpenCodeGoUserAgent(headers, provider);
+    addOpenCodeGoSession(headers, provider, sessionId);
+  }
   if (apiKey && apiKey !== "none") {
     headers["Authorization"] = `Bearer ${apiKey}`;
+  }
+  if (isGateway && _serviceRestartPromise) {
+    log("[Chat] Gateway restart in progress; waiting before sending request");
+    await waitForPromiseWithSignal(_serviceRestartPromise, reqSignal);
+  }
+  if (isGateway && !(await waitForGatewayReady(reqSignal))) {
+    if (reqSignal?.aborted) throw reqSignal.reason || new Error("Request aborted");
+    throw new Error(`Gateway did not become ready within ${Math.round(GATEWAY_READY_TIMEOUT_MS / 1000)}s`);
   }
   // 自动重试：上游/网关间歇性失败（hermes 更新后偶发）时自动重试一次，用户无需手动重发
   let upstream = null;
   for (let attempt = 0; attempt <= 1; attempt++) {
     if (attempt > 0) await new Promise(r => setTimeout(r, 800));
-    upstream = await fetch(`${providerBase}/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model: provider.model || "auto",
-        messages: history,
-        temperature: provider.temperature ?? 0.7,
-        max_tokens: resolveMaxTokens(provider),
-        stream: true,
-        stream_options: { include_usage: true },
-      }),
-      signal: reqSignal,
-    });
+    try {
+      upstream = await fetch(`${providerBase}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: provider.model || "auto",
+          messages: history,
+          temperature: provider.temperature ?? 0.7,
+          max_tokens: resolveMaxTokens(provider),
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+        signal: reqSignal,
+      });
+    } catch (e) {
+      const causeCode = e?.cause?.code || "";
+      const gatewayUnavailable = isGateway && ["ECONNREFUSED", "ECONNRESET", "UND_ERR_SOCKET", "ETIMEDOUT"].includes(causeCode);
+      if (attempt === 0 && gatewayUnavailable && !reqSignal?.aborted) {
+        log(`[Chat] Gateway connection refused; waiting up to ${Math.round(GATEWAY_READY_TIMEOUT_MS / 1000)}s for restart`);
+        if (await waitForGatewayReady(reqSignal)) {
+          log("[Chat] Gateway recovered; retrying request");
+          continue;
+        }
+        if (reqSignal?.aborted) throw reqSignal.reason || e;
+        throw new Error(`Gateway did not recover within ${Math.round(GATEWAY_READY_TIMEOUT_MS / 1000)}s`, { cause: e });
+      }
+      throw e;
+    }
     if (upstream.ok && upstream.body) break;
     if (attempt === 0) {
       const errText = await upstream.text().catch(() => "");
@@ -2388,8 +2439,12 @@ function createChatStream(sessionId, message, reqSignal, systemOverride, modelOv
             const timeoutTimer = setTimeout(() => timeoutController.abort(), PROVIDER_TIMEOUT_MS);
             const signal = combineSignals([timeoutController.signal, stopCtrl.signal]);
 
-            const upstream = await chatRequest(provider, normalizedMessage, history, signal);
-            clearTimeout(timeoutTimer);
+            let upstream;
+            try {
+              upstream = await chatRequest(provider, normalizedMessage, history, signal, sessionId);
+            } finally {
+              clearTimeout(timeoutTimer);
+            }
 
             hadToolCalls = false;
             let usageReported = false;
@@ -2457,7 +2512,8 @@ function createChatStream(sessionId, message, reqSignal, systemOverride, modelOv
             break;
 
           } catch (e) {
-            const errMsg = e.message || String(e);
+            const causeCode = e?.cause?.code || "";
+            const errMsg = (e.message || String(e)) + (causeCode ? ` (${causeCode})` : "");
             log(`Chat provider "${provider.name}" failed: ${errMsg}`);
             requestError = errMsg;
             if (isFallback) sendJSON({ info: `备选 "${provider.name}" 失败: ${errMsg}` });
@@ -2488,7 +2544,7 @@ function createChatStream(sessionId, message, reqSignal, systemOverride, modelOv
         finalizeAssistantMessage(sessionId, _assistantContent, { tools: responseTools, systemOverride });
 
         if (session.title === "New Chat" && session.messages.length >= 2) {
-          autoTitle(message, allProviders[0]).then(title => {
+          autoTitle(message, allProviders[0], sessionId).then(title => {
             const s2 = getSession(sessionId);
             if (s2 && s2.title === "New Chat") {
               s2.title = title;
@@ -2671,8 +2727,12 @@ async function runChatWS(ws, sessionId, message, systemOverride, modelOverride) 
         const timeoutTimer = setTimeout(() => timeoutController.abort(), PROVIDER_TIMEOUT_MS);
         const signal = combineSignals([timeoutController.signal, stopCtrl.signal]);
 
-        const upstream = await chatRequest(provider, normalizedMessage, history, signal);
-        clearTimeout(timeoutTimer);
+        let upstream;
+        try {
+          upstream = await chatRequest(provider, normalizedMessage, history, signal, sessionId);
+        } finally {
+          clearTimeout(timeoutTimer);
+        }
 
         const localParser = createSSEParser(
           (delta) => { fullReply += delta; sendJSON({ delta }); cacheEntry.reply = fullReply; },
@@ -2730,7 +2790,8 @@ async function runChatWS(ws, sessionId, message, systemOverride, modelOverride) 
         if (!requestError) requestError = null;
         break;
       } catch (e) {
-        const errMsg = e.message || String(e);
+        const causeCode = e?.cause?.code || "";
+        const errMsg = (e.message || String(e)) + (causeCode ? ` (${causeCode})` : "");
         log(`Chat provider "${provider.name}" failed: ${errMsg}`);
         requestError = errMsg;
         if (isFallback) sendJSON({ info: `备选 "${provider.name}" 失败: ${errMsg}` });
@@ -2749,7 +2810,7 @@ async function runChatWS(ws, sessionId, message, systemOverride, modelOverride) 
     }
 
     if (!requestError && session.title === "New Chat" && session.messages.length >= 2) {
-      autoTitle(message, allProviders[0]).then(title => {
+      autoTitle(message, allProviders[0], sessionId).then(title => {
         const s2 = getSession(sessionId);
         if (s2 && s2.title === "New Chat") { s2.title = title; saveSession(s2); }
       }).catch(() => {});
@@ -3051,6 +3112,41 @@ function isPortListening(port) {
   return false;
 }
 
+const GATEWAY_READY_TIMEOUT_MS = 120000;
+
+async function waitForGatewayReady(signal, timeoutMs = GATEWAY_READY_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return false;
+    try {
+      const response = await fetch(`http://127.0.0.1:${GATEWAY_PORT}/health`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      try { await response.body?.cancel(); } catch {}
+      if (response.ok) return true;
+    } catch {}
+    if (signal?.aborted) return false;
+    const waitMs = Math.min(500, Math.max(0, deadline - Date.now()));
+    if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+  }
+  return false;
+}
+
+async function waitForPromiseWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) throw signal.reason || new Error("Request aborted");
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason || new Error("Request aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 function findPidByCmd(pattern, binPath) {
   try {
     const dirs = readdirSync("/proc").filter(d => /^\d+$/.test(d));
@@ -3131,11 +3227,11 @@ async function waitForExit(pid, timeoutMs = 5000) {
   }
 }
 
-async function stopPid(pidPath) {
+async function stopPid(pidPath, gracefulTimeoutMs = 1500) {
   const pid = readPid(pidPath);
   if (pid) {
     try { process.kill(pid, "SIGTERM"); } catch {}
-    await waitForExit(pid, 1500);
+    await waitForExit(pid, gracefulTimeoutMs);
     if (pidAlive(pid)) {
       try { process.kill(pid, "SIGKILL"); } catch {}
       await new Promise(r => setTimeout(r, 200));
@@ -5349,26 +5445,70 @@ async function handleFetch(req) {
 
   // 重启网关 + 仪表盘（P0 修复 v0.20.65：配置落盘后必须重启网关以使 provider/API key 生效，
   // 并在拉起前清掉抢占端口的外来 hermes 进程（legacy 兜底；当前主要靠端口迁移到 8742 规避 studio 网关冲突）。
-  async function restartHermesServices() {
+  async function restartHermesServices(reason = "api") {
+    if (_gwRestartTimer) {
+      clearTimeout(_gwRestartTimer);
+      _gwRestartTimer = null;
+    }
+    if (_serviceRestartPromise) {
+      _serviceRestartAgain = true;
+      log(`[gateway-restart] ${reason}: merged into active restart`);
+      return _serviceRestartPromise;
+    }
+
+    _gwRestartInProgress = true;
+    const restartOperation = (async () => {
+      let result = null;
+      do {
+        _serviceRestartAgain = false;
+        try {
+          await stopPid(PID_GATEWAY, 15000);
+          await stopPid(PID_DASHBOARD, 5000);
+          await forceKillHermes();
+          resetGatewayCrashLoop();
+          await new Promise(r => setTimeout(r, 1500));
+          const gateway = spawnHermes("gateway", PID_GATEWAY, ["gateway", "run", "--replace"]);
+          const dashboard = spawnHermes("dashboard", PID_DASHBOARD, ["dashboard", "--host", DASHBOARD_BIND, "--port", String(DASHBOARD_PORT), "--no-open", "--insecure"]);
+          const gatewayReady = gateway?.ok !== false && await waitForGatewayReady(null);
+          if (!gatewayReady) log(`[gateway-restart] ${reason}: Gateway did not become healthy within ${Math.round(GATEWAY_READY_TIMEOUT_MS / 1000)}s`);
+          result = { gateway, dashboard, gateway_ready: gatewayReady };
+        } catch (e) {
+          log("重启网关/仪表盘失败: " + (e && e.message));
+          result = { error: String(e && e.message) };
+        }
+      } while (_serviceRestartAgain && result);
+
+      if (_serviceRestartAgain) {
+        log(`[gateway-restart] ${reason}: another restart was requested while applying configuration`);
+      }
+      return result;
+    })();
+
+    _serviceRestartPromise = restartOperation;
     try {
-      await stopPid(PID_GATEWAY);
-      await stopPid(PID_DASHBOARD);
-      await forceKillHermes();
-      resetGatewayCrashLoop();
-      await new Promise(r => setTimeout(r, 1500));
-      const r1 = spawnHermes("gateway",   PID_GATEWAY,   ["gateway", "run", "--replace"]);
-      const r2 = spawnHermes("dashboard", PID_DASHBOARD, ["dashboard", "--host", DASHBOARD_BIND, "--port", String(DASHBOARD_PORT), "--no-open", "--insecure"]);
-      return { gateway: r1, dashboard: r2 };
-    } catch (e) {
-      log("重启网关/仪表盘失败: " + (e && e.message));
-      return { error: String(e && e.message) };
+      return await restartOperation;
+    } finally {
+      if (_serviceRestartPromise === restartOperation) _serviceRestartPromise = null;
+      _serviceRestartAgain = false;
+      _gwRestartInProgress = false;
     }
   }
 
   if (path === "/api/restart" && req.method === "POST") {
-    log("Restarting gateway ...");
-    const res = await restartHermesServices();
-    return new Response(JSON.stringify(res), { headers: jsonHeaders() });
+    const body = await req.json().catch(() => ({}));
+    const reason = String(body?.reason || "api").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 48) || "api";
+    let originHost = "none";
+    try {
+      const origin = req.headers.get("origin");
+      if (origin) originHost = new URL(origin).host;
+    } catch { originHost = "invalid"; }
+    const userAgent = String(req.headers.get("user-agent") || "unknown").replace(/[\r\n]/g, " ").slice(0, 120);
+    log(`[api/restart] reason=${reason} origin=${originHost} user-agent="${userAgent}"`);
+    const res = await restartHermesServices(reason);
+    const response = res?.gateway_ready === false && !res.error
+      ? Object.assign({}, res, { error: `Gateway did not become healthy within ${Math.round(GATEWAY_READY_TIMEOUT_MS / 1000)}s` })
+      : res;
+    return new Response(JSON.stringify(response), { status: response?.error ? 503 : 200, headers: jsonHeaders() });
   }
 
   // Dashboard 独立启停
@@ -8932,29 +9072,21 @@ async function handleFetch(req) {
   // 不可放在 handleFetch 内——每请求重置会让防抖完全失效。
   function _triggerGatewayRestart(reason) {
     const tag = reason || "config";
-    if (_gwRestartInProgress) {
-      log(`[gw-restart] ${tag}: 重启进行中，跳过`);
+    if (_gwRestartInProgress || _serviceRestartPromise) {
+      _serviceRestartAgain = true;
+      log(`[gw-restart] ${tag}: 重启进行中，合并配置变更`);
       return;
     }
     log(`[gw-restart] ${tag}: 已排队重启请求（2s 防抖）`);
     if (_gwRestartTimer) clearTimeout(_gwRestartTimer);
     _gwRestartTimer = setTimeout(async () => {
       _gwRestartTimer = null;
-      _gwRestartInProgress = true;
       try {
         log(`[gw-restart] ${tag}: 开始重启 gateway + dashboard ...`);
-        await stopPid(PID_GATEWAY);
-        await stopPid(PID_DASHBOARD);
-        await forceKillHermes();
-        resetGatewayCrashLoop();
-        await new Promise(r => setTimeout(r, 1500));
-        const r1 = spawnHermes("gateway",   PID_GATEWAY,   ["gateway", "run", "--replace"]);
-        const r2 = spawnHermes("dashboard", PID_DASHBOARD, ["dashboard", "--host", DASHBOARD_BIND, "--port", String(DASHBOARD_PORT), "--no-open", "--insecure"]);
-        log(`[gw-restart] ${tag}: 重启完成 gateway=${JSON.stringify(r1)} dashboard=${JSON.stringify(r2)}`);
+        const result = await restartHermesServices(`auto-${tag}`);
+        log(`[gw-restart] ${tag}: 重启完成 ${JSON.stringify(result)}`);
       } catch (e) {
         log(`[gw-restart] ${tag}: 重启失败 ${e?.message || e}`);
-      } finally {
-        _gwRestartInProgress = false;
       }
     }, 2000);
   }
@@ -9475,16 +9607,15 @@ async function handleFetch(req) {
         return risky ? JSON.stringify(s) : s;
       };
 
-      // ── 构建 providers: 段（v0.20.33 修复）──
-      // Hermes 0.18.x/0.19.0 选 provider 依赖 providers: 列表，仅写 model.provider 会报
-      // "No inference provider configured"。因此除本地 hermes 代理外，A/B/custom 全部写 providers: 段。
+      // ── 构建 providers: 段 ──
+      // A 类由 Hermes 原生 provider registry 处理；B 类、本地与自定义端点才需要 providers: 覆盖。
       const customEntries = Object.entries(allProvConfig)
         .sort(([a], [b]) => {
           if (a === providerId) return -1;
           if (b === providerId) return 1;
           return a.localeCompare(b);
         })
-        .filter(([id]) => id !== "hermes")
+        .filter(([id]) => id !== "hermes" && PROVIDER_CLASSES[id] !== "A")
         .map(([id, pcfg]) => {
           const preset = PROVIDER_PRESETS[id];
           let baseUrl = String(pcfg.base_url || "").trim();

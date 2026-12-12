@@ -5,6 +5,18 @@
 
 ---
 
+## v1.0.1.1（2026-12-12）
+
+**OpenCode Go 原生 Provider + Gateway 重启期间的请求恢复**：
+
+- Hermes 1.0.1 已内置 `opencode-go` provider；模型服务表单新增原生预设，保存为 Hermes 原生 ID，并使用 `OPENCODE_GO_API_KEY`。官方直连地址为 `https://opencode.ai/inference/go/v1`。
+- Dashboard 直连回退与标题请求使用当前对话 ID 发送 `x-opencode-session`，并带客户端专属 User-Agent；经 Hermes Gateway 的请求继续使用 Hermes 原生会话头处理。
+- Hermes 原生 A 类 Provider 不再写入自定义 `providers:` 覆盖；会话级模型切换仍可按原生 Provider ID 通过 Gateway 执行。
+- Gateway 重启改为 single-flight，期间到达的配置重启合并执行；聊天请求等待 Gateway 健康检查并重试常见连接中断。重启日志记录触发原因和请求来源；Provider 配置未变化时跳过保存与重启。
+- 本版仅含包内变更，Hermes 核心保持 `1.0.1`；按版本规则将 FPK manifest 递增为 `1.0.1.1`。
+
+---
+
 ## v1.0.1（2026-12-11）
 
 - 上游 Hermes Agent 升级到 [v1.0.1](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.1)。按版本绑定规则，fnOS 包版本同步为 `1.0.1`。

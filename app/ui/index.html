@@ -6160,6 +6160,7 @@ PV.providerPresets = {
   baichuan:{name:'百川 Baichuan',base_url:'https://api.baichuan-ai.com/v1',models:['baichuan4','baichuan3-turbo','baichuan2-53b']},
   together:{name:'Together AI',base_url:'https://api.together.xyz/v1',models:['meta-llama/Llama-3.3-70B-Instruct-Turbo','meta-llama/Llama-3.1-405B-Instruct-Turbo','Qwen/Qwen2.5-72B-Instruct-Turbo']},
   openrouter:{name:'OpenRouter',base_url:'https://openrouter.ai/api/v1',models:['openai/gpt-4o','anthropic/claude-3.5-sonnet','google/gemini-pro-1.5','meta-llama/llama-3.1-405b-instruct']},
+  'opencode-go':{name:'OpenCode Go',provider_id:'opencode-go',base_url:'https://opencode.ai/inference/go/v1',models:['deepseek-v4-flash','deepseek-v4-pro','kimi-k3','kimi-k2.7-code','kimi-k2.6','kimi-k2.5','gpt-5.6-luna','grok-4.5','glm-5.3','glm-5.3-flash','glm-5.2','glm-5.1','glm-5','mimo-v2.5-pro','mimo-v2.5','mimo-v2-pro','mimo-v2-omni','minimax-m3','minimax-m2.7','minimax-m2.5','qwen3.8-max','qwen3.7-max','qwen3.7-plus','qwen3.6-plus','qwen3.5-plus','hy3','hy3-preview','muse-spark-1.2-contributor','muse-spark-1.3-contributor']},
   fireworks:{name:'Fireworks AI',base_url:'https://api.fireworks.ai/inference/v1',models:['accounts/fireworks/models/llama-v3p3-70b-instruct','accounts/fireworks/models/mixtral-8x22b-instruct']},
   perplexity:{name:'Perplexity',base_url:'https://api.perplexity.ai',models:['sonar','sonar-pro','sonar-reasoning']},
   azure:{name:'Azure OpenAI',base_url:'https://YOUR-RESOURCE.openai.azure.com/openai',models:['gpt-4o','gpt-4','gpt-35-turbo']}
@@ -10753,7 +10754,7 @@ function stopServices(which){
 }
 function restartServices(){
   _connecting = true;
-  apiPost('/api/restart', {}).then(function(r){ if(r && r.error){ toast('重启失败：'+r.error); _connecting=false; } else toast('正在重启服务'); tickStatus(); }).catch(function(e){ toast('重启请求失败：'+e.message); _connecting=false; });
+  apiPost('/api/restart', {reason:'manual-ui'}).then(function(r){ if(r && r.error){ toast('重启失败：'+r.error); _connecting=false; } else toast('正在重启服务'); tickStatus(); }).catch(function(e){ toast('重启请求失败：'+e.message); _connecting=false; });
 }
 function pollStatus(){
   var tries=0;
@@ -11109,10 +11110,11 @@ function addProvider(){
   // 添加模型服务：默认「自定义」，不预填任何模型
   openProviderModal();
 }
-function closeProviderModal(){ var m=document.getElementById('providerModal'); if(m) m.style.display='none'; _providerModelCache=null; _providerModelTestResults={}; _editingProviderHasKey=false; }
+function closeProviderModal(){ var m=document.getElementById('providerModal'); if(m) m.style.display='none'; _providerModelCache=null; _providerModelTestResults={}; _editingProviderHasKey=false; _providerPresetAutoName=''; }
 var _providerModelCache = null; // 编辑 Provider 时的模型列表 [{id,name,enabled,default}]
 var _providerModelTestResults = {}; // 「测试所有模型」结果缓存：{ 列表下标: {ok, latency, error} }
 var _editingProviderHasKey = false; // 当前编辑的 Provider 是否已配置 Key（用于跳过空 Key 校验）
+var _providerPresetAutoName = '';
 function editProvider(idx){
   var m=document.getElementById('providerModal'); if(!m) return;
   // Portal：移到 body 直接子元素，避开 .page.active (display:flex) 的 stacking context
@@ -11126,6 +11128,7 @@ function editProvider(idx){
     });
   }
   var p = (idx!=null && _cfg.providers[idx]) ? _cfg.providers[idx] : null;
+  _providerPresetAutoName = '';
   var titleEl=document.getElementById('providerModalTitle'); if(titleEl) titleEl.textContent = p ? '编辑模型提供商' : '添加模型提供商';
   _providerModelTestResults = {};
   document.getElementById('providerId').value = p ? (p.id||idx) : '';
@@ -11162,12 +11165,19 @@ function editProvider(idx){
   } else if(p && p.model){
     _providerModelCache = [_normModel({ id: p.model, name: p.model, enabled: true, default: true })];
   }
-  if(p && p.preset && document.getElementById('providerPreset')) document.getElementById('providerPreset').value = p.preset;
+  if(p && document.getElementById('providerPreset')) document.getElementById('providerPreset').value = p.preset || (p.id==='opencode-go'?'opencode-go':'');
   renderProviderModels();
 }
 function onProviderPresetChange(){
   var preset=document.getElementById('providerPreset').value;
   var def = preset ? PV.providerPresets[preset] : null;
+  var nameInput=document.getElementById('providerName');
+  if(_providerPresetAutoName && nameInput.value.trim()===_providerPresetAutoName) nameInput.value='';
+  _providerPresetAutoName='';
+  if(def && def.provider_id && !nameInput.value.trim()){
+    nameInput.value=def.name;
+    _providerPresetAutoName=def.name;
+  }
   if(def && def.base_url) document.getElementById('providerBaseUrl').value = def.base_url;
   if(def && def.models && def.models.length){
     _providerModelCache = def.models.map(function(mo){ return _normModel({ id: mo, name: mo, enabled: true, default: false }); });
@@ -11567,7 +11577,8 @@ function validateProvider(evt){
 function buildProviderObj(){
   var id=document.getElementById('providerId').value;
   var preset=document.getElementById('providerPreset').value;
-  var name=document.getElementById('providerName').value.trim() || '自定义 Provider';
+  var presetDef=preset ? PV.providerPresets[preset] : null;
+  var name=document.getElementById('providerName').value.trim() || (presetDef && presetDef.provider_id ? presetDef.name : '自定义 Provider');
   var models = (_providerModelCache||[]).map(function(m){ return { id: m.id, name: m.name||m.id, enabled: m.enabled!==false, default: m.default===true, capabilities: m.capabilities||[], input_types: m.input_types||[], context_window: m.context_window||0, max_output_tokens: m.max_output_tokens||0, supports_reasoning: m.supports_reasoning===true }; });
   var defaultModel = '';
   models.forEach(function(m){ if(m.default) defaultModel = m.id; });
@@ -11576,7 +11587,7 @@ function buildProviderObj(){
     if(first) defaultModel = first.id;
   }
   return {
-    id: id || ('custom_'+uid()),
+    id: id || (presetDef && presetDef.provider_id) || ('custom_'+uid()),
     name: name,
     base_url: document.getElementById('providerBaseUrl').value.trim(),
     api_key: document.getElementById('providerKey').value,
@@ -11590,13 +11601,36 @@ function buildProviderObj(){
   };
 }
 function saveProvider(){
-  var name=document.getElementById('providerName').value.trim();
+  var nameInput=document.getElementById('providerName');
+  var preset=document.getElementById('providerPreset').value;
+  var presetDef=preset ? PV.providerPresets[preset] : null;
+  var currentId=document.getElementById('providerId').value;
+  if(currentId==='opencode-go' && preset!=='opencode-go'){
+    toast('OpenCode Go 原生 Provider 的类型固定；如需改用其他 Provider，请新增条目。');
+    return;
+  }
+  if(presetDef && presetDef.provider_id && currentId && currentId!==presetDef.provider_id){
+    toast('现有条目仍是自定义 Provider；请新增 OpenCode Go 原生 Provider 并重新填写 API Key。');
+    return;
+  }
+  var name=nameInput.value.trim() || (presetDef && presetDef.provider_id ? presetDef.name : '');
   if(!name){ toast('请填写 Provider 名称'); return; }
+  if(!nameInput.value.trim()) nameInput.value=name;
   var provider = buildProviderObj();
   var existing = _cfg.providers || [];
-  var found = false;
-  for(var i=0;i<existing.length;i++){ if(existing[i].id===provider.id || (existing[i].name&&provider.name&&existing[i].name===provider.name)){ existing[i]=provider; found=true; break; } }
-  if(!found) existing.push(provider);
+  var foundIndex = -1;
+  for(var i=0;i<existing.length;i++){ if(existing[i].id===provider.id || (existing[i].name&&provider.name&&existing[i].name===provider.name)){ foundIndex=i; break; } }
+  if(foundIndex>=0 && presetDef && presetDef.provider_id && existing[foundIndex].id!==provider.id){
+    toast('已存在同名的自定义 Provider；请先改名，再新增 OpenCode Go 原生 Provider。');
+    return;
+  }
+  if(foundIndex>=0 && !provider.api_key && _providerSaveSignature(existing[foundIndex])===_providerSaveSignature(provider)){
+    toast('配置未变化，无需重启');
+    closeProviderModal();
+    return;
+  }
+  if(foundIndex>=0) existing[foundIndex]=provider;
+  else existing.push(provider);
   _cfg.providers = existing;
   if(!_cfg.active_provider) _cfg.active_provider = provider.name;
   // 守卫（Issue #2）：至少有一个真实 Provider（非 hermes）才允许保存并自动重启网关
@@ -11613,11 +11647,27 @@ function saveProvider(){
       // 保存后立即重启网关，使新配置（含 API key）对网关生效。
       // 本包网关端口已迁移到 8742、仪表盘到 9219，从根本上规避同机 hermes-studio 对其 8642 网关的 `--replace` 抢占
       // （跨用户进程无法被本包 kill 清除），避免干净重装/并存时被分流到无 provider 的网关。
-      apiPost('/api/restart', {}).catch(function(){ /* 非致命，状态轮询会反映 */ });
+      apiPost('/api/restart', {reason:'provider-save'}).catch(function(){ /* 非致命，状态轮询会反映 */ });
       // 用户要求（v0.20.65）：保存模型后默认创建一个「默认助手」会话以激活网关
       ensureDefaultSession();
     }
   }).catch(function(e){ toast('保存失败：'+e.message); });
+}
+function _providerSaveSignature(p){
+  var models=(Array.isArray(p.models)?p.models:[]).map(function(m){
+    return _normModel(typeof m==='string'?{id:m,name:m}:m);
+  });
+  return JSON.stringify({
+    id:p.id||'',
+    name:p.name||'',
+    base_url:p.base_url||'',
+    model:p.model||'',
+    models:models,
+    note:p.note||'',
+    temperature:Number(p.temperature==null?0.7:p.temperature),
+    max_tokens:Number(p.max_tokens==null?4096:p.max_tokens),
+    preset:p.preset||''
+  });
 }
 
 // 用户要求（v0.20.65）：保存模型后确保至少存在一个「默认助手」会话，
@@ -14588,7 +14638,7 @@ function confirmHermesUpdate(){
     (function poll(){
       tries++;
       apiGet('/api/hermes/update/status').then(function(d){
-        if(d && d.status==='done'){ toast('Hermes 更新完成，正在重启'); apiPost('/api/restart',{}); var btn=document.getElementById('hermesUpdateBtn'); if(btn) btn.style.display='none'; }
+        if(d && d.status==='done'){ toast('Hermes 更新完成，正在重启'); apiPost('/api/restart',{reason:'hermes-update'}); var btn=document.getElementById('hermesUpdateBtn'); if(btn) btn.style.display='none'; }
         else if(d && d.status==='error'){ toast('更新失败'); }
         else if(tries<40){ setTimeout(poll, 2000); }
       }).catch(function(){ if(tries<40) setTimeout(poll,2000); });

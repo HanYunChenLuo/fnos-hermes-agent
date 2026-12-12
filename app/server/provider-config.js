@@ -1,5 +1,5 @@
 // provider-config.js — 供应商配置统一数据源
-// ── 供应商预设（18个）──────────────────────────────────────────────
+// ── 供应商预设（26个）──────────────────────────────────────────────
 export const PROVIDER_PRESETS = {
   "openai":          { name: "OpenAI",        base_url: "https://api.openai.com/v1" },
   "deepseek":        { name: "DeepSeek",       base_url: "https://api.deepseek.com" },
@@ -27,6 +27,7 @@ export const PROVIDER_PRESETS = {
   "alibaba-coding-plan": { name: "Alibaba Cloud (Coding Plan)", base_url: "https://coding-intl.dashscope.aliyuncs.com/v1" },
   "xiaomi":              { name: "Xiaomi MiMo",                base_url: "https://api.xiaomimimo.com/v1" },
   "tencent-tokenhub":    { name: "Tencent TokenHub",           base_url: "https://tokenhub.tencentmaas.com/v1" },
+  "opencode-go":         { name: "OpenCode Go",                base_url: "https://opencode.ai/inference/go/v1" },
 };
 
 // ── 每个供应商的可用模型列表（只保留当前主力型号）──────────────────────
@@ -103,6 +104,14 @@ export const PROVIDER_MODELS = {
   "tencent-tokenhub": [
     "hy3-preview",
   ],
+  // Hermes 原生 OpenCode Go provider；模型列表对齐 v1.0.1 的静态目录，Dashboard 也可实时获取。
+  "opencode-go": [
+    "deepseek-v4-flash", "deepseek-v4-pro", "kimi-k3", "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5",
+    "gpt-5.6-luna", "grok-4.5", "glm-5.3", "glm-5.3-flash", "glm-5.2", "glm-5.1", "glm-5",
+    "mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-pro", "mimo-v2-omni", "minimax-m3", "minimax-m2.7",
+    "minimax-m2.5", "qwen3.8-max", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus",
+    "hy3", "hy3-preview", "muse-spark-1.2-contributor", "muse-spark-1.3-contributor",
+  ],
 };
 
 // ── 供应商 → 环境变量名映射 ─────────────────────────────────────────
@@ -121,6 +130,7 @@ export const PROVIDER_API_KEYS = {
   "gmi": "GMI_API_KEY",             "kilocode": "KILOCODE_API_KEY",
   "alibaba-coding-plan": "ALIBABA_CODING_PLAN_API_KEY",
   "xiaomi": "XIAOMI_API_KEY",       "tencent-tokenhub": "TOKENHUB_API_KEY",
+  "opencode-go": "OPENCODE_GO_API_KEY",
 };
 
 // ── A/B 分类（Sam 任务16 决策表）─────────────────────────────────────
@@ -140,7 +150,7 @@ export const PROVIDER_CLASSES = {
   // ── 新增商均为 Hermes 内置（A 类：只写 model 段、base_url 编辑框只读） ──
   "stepfun": "A",        "arcee": "A",          "gmi": "A",
   "kilocode": "A",       "alibaba-coding-plan": "A",  "xiaomi": "A",
-  "tencent-tokenhub": "A",
+  "tencent-tokenhub": "A", "opencode-go": "A",
 };
 
 // ── provider id → Hermes 内部 provider id 映射 ───────────────────────
