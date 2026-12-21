@@ -81,14 +81,44 @@ for requirement in config.get("tool", {}).get("uv", {}).get("override-dependenci
     delta_dir=""
     _gh_repo="${GITHUB_REPO:-HanYunChenLuo/fnos-hermes-agent}"
     _asset="wheels-delta-v${HERMES_VERSION}.tar.gz"
+
+    # v1.0.1.2 速度优化④：带失速检测的分段并行下载。
+    # 实测 ghproxy/ghfast 等公共加速镜像时常假死（连接成功但 0 B/s）——此前 --max-time 600
+    # 意味着最坏在死镜像上挂满 10 分钟才回退。--speed-limit/--speed-time：低于 25KB/s 持续
+    # 15s 立即中断；≥10MB 的文件用 8 连接 Range 分段并行（GitHub release 资产支持 206）。
+    _fetch_file() {  # $1=url $2=输出文件
+        _f_url="$1"; _f_out="$2"
+        _f_size="$(curl -fsIL --max-time 20 "${_f_url}" 2>>"${LOG_FILE}" | tr -d '\r' | grep -i '^content-length:' | tail -1 | awk '{print $2}')"
+        if [ -z "${_f_size}" ] || [ "${_f_size}" -lt 10485760 ] 2>/dev/null; then
+            curl -fL --retry 2 --connect-timeout 15 --speed-limit 25600 --speed-time 15 --max-time 600 \
+                -o "${_f_out}" "${_f_url}" >>"${LOG_FILE}" 2>&1
+            return $?
+        fi
+        _f_n=8
+        _f_chunk=$(( (_f_size + _f_n - 1) / _f_n ))
+        rm -f "${_f_out}".part.*
+        _f_i=0
+        while [ $(( _f_i * _f_chunk )) -lt "${_f_size}" ]; do
+            _f_start=$(( _f_i * _f_chunk ))
+            _f_end=$(( _f_start + _f_chunk - 1 ))
+            [ "${_f_end}" -ge "${_f_size}" ] && _f_end=$(( _f_size - 1 ))
+            curl -fsL --connect-timeout 15 --speed-limit 25600 --speed-time 20 --max-time 420 \
+                -r "${_f_start}-${_f_end}" -o "${_f_out}.part.${_f_i}" "${_f_url}" >>"${LOG_FILE}" 2>&1 &
+            _f_i=$(( _f_i + 1 ))
+        done
+        wait
+        cat "${_f_out}".part.* >"${_f_out}" 2>>"${LOG_FILE}" || true
+        rm -f "${_f_out}".part.*
+        [ "$(wc -c <"${_f_out}" 2>/dev/null || echo 0)" = "${_f_size}" ]
+    }
+
     for _dl in \
         "https://ghproxy.net/https://github.com/${_gh_repo}/releases/latest/download/${_asset}" \
         "https://github.com/${_gh_repo}/releases/latest/download/${_asset}"
     do
         _tmp_delta="$(mktemp -d "${DATA_DIR}/wheels-delta.XXXXXX")" || break
         log_msg "downloading wheels delta: ${_dl}"
-        if curl -fL --retry 2 --connect-timeout 15 --max-time 600 \
-                -o "${_tmp_delta}/delta.tar.gz" "${_dl}" >>"${LOG_FILE}" 2>&1 \
+        if _fetch_file "${_dl}" "${_tmp_delta}/delta.tar.gz" \
             && tar tzf "${_tmp_delta}/delta.tar.gz" >/dev/null 2>&1 \
             && mkdir -p "${_tmp_delta}/wheels" \
             && tar xzf "${_tmp_delta}/delta.tar.gz" -C "${_tmp_delta}/wheels" >>"${LOG_FILE}" 2>&1; then
@@ -97,6 +127,7 @@ for requirement in config.get("tool", {}).get("uv", {}).get("override-dependenci
         fi
         rm -rf "${_tmp_delta}"
     done
+    unset -f _fetch_file 2>/dev/null || true
     if [ -n "${delta_dir}" ]; then
         log_msg "Installing Hermes ${HERMES_VERSION} from wheels delta ($(ls "${delta_dir}" | wc -l) wheels)"
         if env -u PYTHONPATH "${UV}" pip install --offline --find-links "${delta_dir}" \
