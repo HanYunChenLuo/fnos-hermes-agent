@@ -1652,50 +1652,10 @@ export async function handleCustomRoute(req) {
   }
 
   // ── 应用更新（GitHub Releases / Actions） ──
-  if (path === "/api/app/update/check") {
-    try {
-      const pat = getGitHubPAT();
-      const headers = { "Accept": "application/vnd.github+json", "User-Agent": "fnos-hermes-agent" };
-      if (pat) headers["Authorization"] = `Bearer ${pat}`;
-      let r = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=1`, {
-        signal: AbortSignal.timeout(15000),
-        headers,
-      });
-      let data;
-      if (r.ok) {
-        const list = await r.json();
-        data = (Array.isArray(list) && list[0]) || null;
-      }
-      if (!data) {
-        r = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
-          signal: AbortSignal.timeout(15000),
-          headers,
-        });
-        if (!r.ok) throw new Error(`GitHub API ${r.status}`);
-        data = await r.json();
-      }
-      if (!data || !data.tag_name) throw new Error("GitHub API 未返回 release 信息");
-      const tag = String(data.tag_name || "");
-      const latest = tag.replace(/^fnos-hermes-agent_v|^v/, "").trim() || "unknown";
-      const current = APP_VERSION;
-      const updateAvailable = latest !== "unknown" && latest !== current;
-      let download_url = "";
-      if (Array.isArray(data.assets)) {
-        const asset = data.assets.find((a) => /\.fpk$/i.test(a.name || ""));
-        if (asset && asset.browser_download_url) download_url = asset.browser_download_url;
-      }
-      return new Response(JSON.stringify({
-        current, latest, updateAvailable,
-        html_url: data.html_url || "",
-        download_url,
-        published_at: data.published_at || "",
-        body: data.body || "",
-        repo: GITHUB_REPO,
-      }), { headers: jsonHeaders() });
-    } catch (e) {
-      return new Response(JSON.stringify({ error: e.message || String(e) }), { status: 502, headers: jsonHeaders() });
-    }
-  }
+  // v1.0.1.2：/api/app/update/check 已移除——本实现按 releases 列表第一条（created_at 序）取版本
+  // 且用 latest !== current 判定更新（本地版本更新时也会提示"可更新"→ 降级安装）。
+  // 请求不再拦截，落到 monitor.js 的同名实现：按 published_at 取最新已发布 release + compareVersions 严格大于判定。
+
   if (path === "/api/app/update/token" && method === "POST") {
     try {
       const body = await req.json();
@@ -2530,8 +2490,10 @@ export async function handleCustomRoute(req) {
       let smoke = null;
       if (hermesActiveModel && hermesActiveModel !== "auto") {
         try {
+          const _smokeH = { "Content-Type": "application/json" };
+          try { const _mt = readFileSync(`${DATA_DIR}/.monitor_token`, "utf8").trim(); if (_mt) _smokeH["x-monitor-token"] = _mt; } catch {}
           const sr = await fetch(`http://127.0.0.1:${ROOMS_UI_PORT}/api/eval/smoke`, {
-            method: "POST", headers: { "Content-Type": "application/json" },
+            method: "POST", headers: _smokeH,
             body: JSON.stringify({ model: hermesActiveModel, provider: activeId }),
             signal: AbortSignal.timeout(120000),
           });

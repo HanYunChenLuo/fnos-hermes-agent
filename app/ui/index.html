@@ -1930,9 +1930,9 @@
     <div class="update-title">Hermes Agent 应用</div>
     <div class="update-ver">当前 <strong id="appCurrent">--</strong> · 最新 <strong id="appLatest">--</strong></div>
     <button class="ov-actbtn" onclick="checkAppUpdate(event)">检查更新</button>
-    <button class="ov-actbtn start" id="appUpdateBtn" style="display:none" onclick="confirmAppUpdate()">下载安装包 (.fpk)</button>
-    <button class="ov-actbtn start" id="appAutoBtnGh" style="display:none" onclick="autoAppUpdate('github')" title="从 GitHub Release 下载 FPK 更新（需能访问 GitHub）">⬇ GitHub Release 更新</button>
-    <button class="ov-actbtn start" id="appAutoBtnWd" style="display:none" onclick="autoAppUpdate('webdav')" title="从 WebDAV（内部分发通道）下载 FPK 更新，国内网络更快">⚡ WebDAV 更新</button>
+    <button class="ov-actbtn start" id="appAutoBtnGh" style="display:none" onclick="autoAppUpdate('github')" title="从 GitHub Release（HanYunChenLuo/fnos-hermes-agent）自动下载最新 FPK 并安装，期间应用自动重启，无需手动安装">⬇ 一键更新（自动下载安装）</button>
+    <button class="ov-actbtn start" id="appAutoBtnWd" style="display:none" onclick="autoAppUpdate('webdav')" title="从自配 WebDAV/OpenList 通道下载 FPK 更新（HERMES_WD_BASE/HERMES_WD_PATH），国内网络更快">⚡ WebDAV 更新</button>
+    <button class="ov-actbtn" id="appUpdateBtn" style="display:none" onclick="confirmAppUpdate()" title="仅下载 .fpk 文件，需到飞牛应用中心手动安装（不推荐）">下载安装包 (.fpk)（手动）</button>
     <div id="changelogWrap" style="display:none;margin-top:6px;border-top:1px solid var(--border);padding-top:10px">
       <div class="update-title" style="font-size:13px;margin-bottom:6px">本次更新说明</div>
       <div class="update-changelog" id="changelogBody"></div>
@@ -6355,7 +6355,15 @@ var _chState = { defs:{}, channels:{}, current:null, filter:'all' };
 // 修复「点过 TG/企微扫码后，进微信仍在调企微/TG 接口」的轮询串扰 bug。
 var _chQrSeq = 0;
 var _connState = { list:[] };
-var _msgState = { streaming:false, abortCtrl:null, ws:null };
+/* v1.0.1.2 并行多会话流式状态（替代原全局单例 _msgState）：
+   _tabStreaming[sid]：该会话是否流式中（标签栏动画 / 判断「当前会话」是否在回复）
+   _tabWs[sid] / _tabAbort[sid]：该会话的活动连接与中断句柄——chatStop/closeTab 按 sid 精确停止。
+   此前全局单例导致：后台会话流式时在当前会话发消息被误判为「纠偏 redirect」、
+   关闭标签/停止按钮打到错误的会话连接。 */
+var _tabWs = {};
+var _tabAbort = {};
+var _tabStreamSeq = {};   // v1.0.1.2：sid → 流序号——纠偏 redirect 同会话再开流后，旧流收尾不清除新流的流式标记
+function curStreaming(){ return !!(currentSession && _tabStreaming[currentSession]); }
 var _pendingRedirect = false;   // 流式回复中发送的消息 = redirect 中途纠偏标记
 var _persona = 'default';
 var _personaPrompt = '';
@@ -6408,7 +6416,11 @@ function setSessionAgent(sid, aid) { if (sid) { _sessionAgent[sid] = aid; persis
 /* ============================ 基础工具 ============================ */
 function $(s){ return document.querySelector(s); }
 function $$(s){ return document.querySelectorAll(s); }
-function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function esc(s){ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }  // v1.0.1.2：补引号转义——esc 大量用于 title="..." 属性与 onclick 内联字符串，此前双引号/单引号可逃逸属性与 JS 字符串
+/* v1.0.1.2：内联 onclick 的 JS 字符串封装。正确顺序 = 先 JS 转义（' 与 \）得到字面量，再 esc() 做
+   HTML 属性转义（浏览器实体解码后 JS 看到的仍是转义后的字面量）。此前大量
+   esc(jsq(x)) 的写法在 esc 补引号转义后顺序颠倒失效——单引号文件名会打断内联处理器。 */
+function jsq(s){ return String(s==null?'':s).replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
 function uid(){ return 'u'+Date.now().toString(36)+Math.random().toString(36).slice(2,6); }
 function escapeHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 
@@ -6605,6 +6617,16 @@ var _openTabs = [];
 var _tabDrafts = {};
 var _tabStreaming = {};
 var _chatHTML = {};  // sid → chatBody.innerHTML 快照（流式后台继续时保留最新内容，切回时从缓存恢复）
+var _genMsgSeq = 0;  // 流式消息节点 id 序号（同一会话多次发送时 id 唯一，避免 getElementById 命中上一条消息）
+/* v1.0.1.2：保存当前 chatBody 快照（新建会话前调用——newTab/fork/专家切换等路径直接改写
+   currentSession，此前跳过快照导致旧会话视图回切时丢失最新内容）。通道只读视图期间不快照，
+   防止通道内容写进普通会话缓存。 */
+function snapshotCurrentBody(){
+  var _b=document.getElementById('chatBody');
+  if(_b && currentSession && !_channelViewActive) _chatHTML[currentSession] = _b.innerHTML;
+  _foldedMsgs = null;   // v1.0.1.2：即将切到新会话——折叠状态是全局单例，不重置会把旧会话折叠的消息拼进新会话
+  if(_b){ var _fb=_b.querySelector('#rtCondenseBar'); if(_fb) _fb.remove(); }
+}
 try { _openTabs = JSON.parse(localStorage.getItem('hermes_open_tabs') || '[]'); } catch (e) { _openTabs = []; }
 function persistTabs() { try { localStorage.setItem('hermes_open_tabs', JSON.stringify(_openTabs)); } catch (e) {} }
 
@@ -6644,7 +6666,7 @@ function restoreDraft(sid) {
   ta.value = _tabDrafts[sid] || '';
   try { autoResize(ta); } catch (e) {}
   var send = document.getElementById('sendBtn');
-  if (send && !_msgState.streaming) send.disabled = !ta.value.trim();
+  if (send && !curStreaming()) send.disabled = !ta.value.trim();
 }
 
 /* 打开（或激活）一个会话标签 */
@@ -6670,7 +6692,10 @@ function switchTab(sid) {
     return;
   }
   var body = document.getElementById('chatBody');
-  if (body && currentSession) _chatHTML[currentSession] = body.innerHTML;
+  if (body && currentSession && !_channelViewActive) _chatHTML[currentSession] = body.innerHTML;   // v1.0.1.2：通道视图内容不得写入普通会话缓存
+  // 切走的会话仍在流式：立即停止流式朗读（后台不再出声抢占当前会话）
+  if (_tabStreaming[currentSession]) { try { if (_voiceStream.active) _voiceStreamStop(); } catch (e) {} }
+  _foldedMsgs = null;   // v1.0.1.2：折叠状态跟随会话——_foldedMsgs 是全局单例，切换不重置会把 A 会话折叠的消息拼进 B 会话（跨会话串台）
   currentSession = sid;
   renderSessionTabs();
   renderRail(); updateHeader();
@@ -6681,9 +6706,12 @@ function switchTab(sid) {
     if (cached) {
       // 命中内存快照：立即恢复渲染（0 延迟），后台静默拉取最新消息覆盖，避免显示过期内容
       body.innerHTML = cached;
+      var _staleBar = body.querySelector('#rtCondenseBar'); if(_staleBar) _staleBar.remove();   // 快照里残留的折叠条指向已重置的 _foldedMsgs，移除后按需重新折叠
       body.scrollTop = body.scrollHeight;
       hideScrollBtn();
-      loadSessionMessages(sid, true);
+      // 流式中的会话：跳过服务端拉取——快照里带流式消息节点（id 稳定），拉取会把它替换成
+      // 服务端 checkpoint 静态内容、打断后台流式回调查找该节点续写；流式回调本身按全量重绘，无丢失
+      if (!_tabStreaming[sid]) loadSessionMessages(sid, true);
     } else {
       body.innerHTML = '<div class="system-tip">加载中…</div>';
       loadSessionMessages(sid);
@@ -6742,27 +6770,24 @@ function closeTab(sid) {
   // 流式允许后台继续：仅清理 UI 状态（如果当前 tab 被关闭，需要 abort 它的流式，因为没有可见 DOM 了）
   if (_tabStreaming[sid]) {
     if (currentSession === sid) {
+      // 关闭的是当前标签：流式没有可见 DOM 了，全链路停止
       try { fetch(apiUrl('/api/chat/stop'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Monitor-Token': monitorToken || '' }, body: JSON.stringify({ session_id: sid }) }).catch(function () {}); } catch (e) {}
-      if (_msgState.ws) { try { _msgState.ws.close(1000, 'tab closed'); } catch (e) {} _msgState.ws = null; }
-      if (_msgState.abortCtrl) try { _msgState.abortCtrl.abort(); } catch (e) {}
-      _msgState.streaming = false; _msgState.abortCtrl = null;
+      if (_tabWs[sid]) { try { _tabWs[sid].close(1000, 'tab closed'); } catch (e) {} }
+      if (_tabAbort[sid]) try { _tabAbort[sid].abort(); } catch (e) {}
     }
     _tabStreaming[sid] = false;
+    delete _tabWs[sid]; delete _tabAbort[sid];   // v1.0.1.2：句柄随标记一起清（此前无条件 delete——后台标签被关后流仍在跑却先丢了句柄）
   }
   _openTabs.splice(i, 1); persistTabs();
   delete _tabDrafts[sid];
   if (currentSession === sid) {
-    currentSession = _openTabs.length ? _openTabs[Math.min(i, _openTabs.length - 1)] : '';
-    if (currentSession) {
-      renderRail(); updateHeader();
-      restoreDraft(currentSession);
-      loadSessionMessages(currentSession);
-      _syncModelBtn();
-    } else {
+    var _fallback = _openTabs.length ? _openTabs[Math.min(i, _openTabs.length - 1)] : '';
+    currentSession = '';   // v1.0.1.2：置空后走 switchTab——统一处理快照恢复/流式会话跳过拉取，不再手工拼装
+    if (_fallback) { switchTab(_fallback); }
+    else {
       var body = document.getElementById('chatBody');
       if (body) body.innerHTML = '<div class="system-tip">没有打开的会话，点击右上角 + 新建</div>';
-      updateHeader();
-      _syncModelBtn();
+      updateHeader(); _syncModelBtn();
     }
   }
   renderSessionTabs(); renderRail();
@@ -6779,7 +6804,7 @@ function newTab() {
   fetch(apiUrl('/api/sessions'), { method: 'POST', headers: monitorToken ? { 'X-Monitor-Token': monitorToken } : {} })
     .then(function (r) { return r.json(); })
     .then(function (s) {
-      _sessions.unshift(s);
+      _sessions.unshift(s); snapshotCurrentBody();
       currentSession = s.id;
       setSessionAgent(s.id, aid);
       _applyPendingModel(s.id);
@@ -6835,17 +6860,32 @@ function syncSessionTabsVisibility() {
   }
 }
 
-function loadSessions(){
+/* initial=true：首屏加载（允许从最新会话兜底打开一个）；默认为刷新（后台流式 onDone / 圆桌完成等触发）。
+   v1.0.1.2 修复「当前会话被后台运行的会话抢占切换」：刷新路径绝不改写用户视图——
+   ① 当前会话仍在列表时不动 currentSession、不重渲染 chatBody；
+   ② 当前会话消失（如另一窗口删除）时回退到仍打开的相邻标签，绝不静默跳到「最近更新」的会话
+     （后台流式会话每次落盘都刷新 updated_at，永远排列表第一，跳 _sessions[0] 即跳到后台会话）；
+   ③ 仅当激活会话实际变化（首屏兜底/被删回退）且不在通道只读视图时才加载消息。 */
+function loadSessions(initial){
   return fetch(apiUrl('/api/sessions'), { cache:'no-store', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
     .then(function(r){ return r.json(); })
     .then(function(d){
+      var prev = currentSession;
       _sessions = (d && d.sessions) || [];
-      if(!currentSession && _sessions.length){ currentSession = _sessions[0].id; }
-      else if(currentSession && !_sessions.some(function(s){ return s.id===currentSession; })){ currentSession = _sessions.length?_sessions[0].id:''; }
+      var valid = _sessions.map(function(s){ return s.id; });
+      _openTabs = _openTabs.filter(function(sid){ return valid.indexOf(sid) !== -1; });
+      if(!currentSession && initial && _sessions.length){ currentSession = _sessions[0].id; }
+      else if(currentSession && valid.indexOf(currentSession) === -1){
+        currentSession = _openTabs.length ? _openTabs[0] : '';
+        if(!currentSession){   // v1.0.1.2：当前会话已被删除且无其他打开标签——清空视图，不保留陈旧 DOM
+          var _cb=document.getElementById('chatBody');
+          if(_cb) _cb.innerHTML='<div class="system-tip">当前会话已在其他窗口被删除。在左侧选择会话继续。</div>';
+        }
+      }
       syncTabs();
       renderRail(); updateHeader();
       _syncModelBtn();
-      if(currentSession) loadSessionMessages(currentSession);
+      if(currentSession && currentSession !== prev && !_channelViewActive){ loadSessionMessages(currentSession); }
     })
     .catch(function(){ toast('加载会话失败，无法连接后端'); renderRail(); });
 }
@@ -6960,6 +7000,8 @@ function exitChannelView(){
   if(body) body.innerHTML = '<div class="system-tip">已退出通道会话。在左侧选择会话继续。</div>';
   updateHeader();
   loadSessions();
+  // v1.0.1.2：loadSessions 刷新不再自动渲染消息，此处显式恢复；当前会话后台流式中跳过（全量拉取会替换流式消息节点、打断续写）
+  if(currentSession && !_tabStreaming[currentSession]) loadSessionMessages(currentSession);
 }
 function fetchChannelSessions(){
   apiGet('/api/channel-sessions').then(function(res){
@@ -7057,10 +7099,13 @@ function delSession(aid, sid, e){
       var ti = _openTabs.indexOf(sid);
       if(ti!==-1){ _openTabs.splice(ti,1); persistTabs(); }
       delete _tabDrafts[sid]; delete _tabStreaming[sid]; delete _chatHTML[sid]; delete _syncSigCache[sid];
-      if(currentSession===sid) currentSession = _openTabs.length?_openTabs[0]:(_sessions.length?_sessions[0].id:'');
       renderSessionTabs(); renderRail(); updateHeader();
-      if(currentSession) loadSessionMessages(currentSession);
-      else { var b = document.getElementById('chatBody'); if(b) b.innerHTML = '<div class="system-tip">没有打开的会话，点击右上角 + 新建</div>'; }
+      if(currentSession===sid){   // v1.0.1.2：回退统一走 switchTab（流式会话跳过全量拉取），无其他标签时回到空态
+        var _fb2 = _openTabs.length?_openTabs[0]:'';
+        currentSession = '';
+        if(_fb2) switchTab(_fb2);
+        else { var b = document.getElementById('chatBody'); if(b) b.innerHTML = '<div class="system-tip">没有打开的会话，点击右上角 + 新建</div>'; }
+      }
     })
     .catch(function(){ toast('删除会话失败'); });
 }
@@ -7111,12 +7156,13 @@ function newSession(){
 function loadSessionMessages(sid, silent, keepScroll){
   var body = document.getElementById('chatBody');
   if(!body) return;
-  if(silent){ var h = _chatHTML[sid]; if(h) body.innerHTML = h; }  // 静默刷新前确保已有内容（幂等兜底）
   var atBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 80;
   var prevTop = body.scrollTop;
   fetch(apiUrl('/api/sessions/'+encodeURIComponent(sid)), { cache:'no-store', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
     .then(function(r){ if(!r.ok) throw new Error('load'); return r.json(); })
     .then(function(s){
+      if(sid !== currentSession || _channelViewActive || _tabStreaming[sid]) return;   // v1.0.1.2：竞态+流式守卫——期间切换会话/进入通道视图/本会话已开始新一轮流式（旧响应会覆盖新流式节点），一律丢弃
+      _foldedMsgs = null;   // v1.0.1.2：全量重渲染后旧折叠 HTML 失效（避免跨会话/跨渲染拼接）
       var msgs = s.messages || [];
       if(!msgs.length){ body.innerHTML = welcomeHTML(); return; }
       body.innerHTML = msgs.map(function(m){ return msgHTML(m); }).join('');
@@ -7125,7 +7171,7 @@ function loadSessionMessages(sid, silent, keepScroll){
       hideScrollBtn();
       condenseChatBody();
     })
-    .catch(function(){ body.innerHTML = '<div class="system-tip">加载消息失败，请确认后端已连接。</div>'; });
+    .catch(function(){ if(sid === currentSession && !_channelViewActive) body.innerHTML = '<div class="system-tip">加载消息失败，请确认后端已连接。</div>'; });
 }
 
 /* ── 聊天 DOM 治理：消息超过阈值自动折叠最早消息，防长会话/圆桌 DOM 膨胀卡死 ──
@@ -7175,6 +7221,7 @@ function startSessionSync(){
 }
 function pollSessionSync(){
   if(document.hidden) return;
+  if(_channelViewActive) return;   // 通道只读视图：不轮询普通会话，防止拉取结果覆盖通道内容
   var sid = currentSession;
   if(!sid) return;
   // 本窗口正在流式 / 圆桌运行中：DOM 已实时，跳过
@@ -7187,9 +7234,10 @@ function pollSessionSync(){
       if(prevSig === undefined){ _syncSigCache[sid] = d.sig; return; }  // 首次：只建基线不重渲染
       if(prevSig === d.sig) return;
       _syncSigCache[sid] = d.sig;
+      if(sid !== currentSession || _channelViewActive) return;   // 竞态守卫：轮询期间用户已切换会话/进入通道视图
       var prevLast = prevSig.split('|')[1] || '';
       var newLast = d.sig.split('|')[1] || '';
-      loadSessionMessages(sid, false, true);   // 拉最新消息，保持滚动位置
+      loadSessionMessages(sid, false, true);   // 拉最新消息，保持滚动位置（内部再有一次竞态守卫）
       // 另一窗口刚发来新用户消息且回复尚未落盘 → 显示「正在回复」提示
       var body = document.getElementById('chatBody');
       if(body && newLast.indexOf('user:') === 0 && prevLast.indexOf('user:') !== 0){
@@ -7225,7 +7273,6 @@ function msgHTML(m){
     return '<div class="msg user"><div class="chat-sender">你</div><div class="msg-bubble">'+escapeHtml(text).replace(/\n/g,'<br>')+imgHtml+'</div><div class="msg-meta">你 · '+fmtDateTime(m.ts||m.created_at||Date.now())+'</div></div>';
   }
   var toolsHtml = toolCallsHTML(m.tools);
-  var msgText = esc(text).replace(/'/g,"\\'").replace(/\n/g,' ');
   var actionsHtml = '<div class="msg-actions">' +
     '<button class="msg-act-btn" onclick="speakMsg(this)" title="语音播放"><svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>播放</button>' +
     '<button class="msg-act-btn" onclick="quoteMsg(this)" title="引用回复"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>引用</button>' +
@@ -7437,10 +7484,10 @@ function fmRefresh(){
       var icon = item.type==='dir' ? '📁' : (item.name.match(/\.(js|ts|py|sh|json|yaml|yml|md|txt|csv|html|htm)$/i) ? '📄' : '📃');
       var size = item.type==='file' ? (item.size>1024 ? (item.size/1024).toFixed(1)+'KB' : item.size+'B') : '';
       var act = item.type==='dir' ? '' :
-        '<span class="ws-file-act" title="下载" onclick="event.stopPropagation();fmDownload(\''+esc(item.path).replace(/'/g,"\\'")+'\')">⬇</span>'+
-        '<span class="ws-file-act" title="附加到对话" onclick="event.stopPropagation();fmAttachPath(\''+esc(item.path).replace(/'/g,"\\'")+'\')">📎</span>'+
-        '<span class="ws-file-del" title="删除" onclick="event.stopPropagation();fmDelete(\''+esc(item.path).replace(/'/g,"\\'")+'\')">\ud83d\uddd1</span>';
-      return '<div class="ws-file-item" onclick="'+(item.type==='dir'?'fmOpenDir':'fmOpenFile')+'(\''+esc(item.path).replace(/'/g,"\\'")+'\')">' +
+        '<span class="ws-file-act" title="下载" onclick="event.stopPropagation();fmDownload(\''+esc(jsq(item.path))+'\')">⬇</span>'+
+        '<span class="ws-file-act" title="附加到对话" onclick="event.stopPropagation();fmAttachPath(\''+esc(jsq(item.path))+'\')">📎</span>'+
+        '<span class="ws-file-del" title="删除" onclick="event.stopPropagation();fmDelete(\''+esc(jsq(item.path))+'\')">\ud83d\uddd1</span>';
+      return '<div class="ws-file-item" onclick="'+(item.type==='dir'?'fmOpenDir':'fmOpenFile')+'(\''+esc(jsq(item.path))+'\')">' +
         '<span class="ws-file-icon">'+icon+'</span>' +
         '<span class="ws-file-name">'+esc(item.name)+'</span>' +
         '<span class="ws-file-size">'+size+'</span>' +
@@ -7559,7 +7606,7 @@ function fmAttach(){ fmAttachPath(_fmEditPath); }
 function fmSaveFile(){
   if(!_fmEditPath) return;
   var content=document.getElementById('fmEditor').value;
-  fetch(apiUrl('/api/files/write'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:_fmEditPath,content:content})})
+  fetch(apiUrl('/api/files/write'),{method:'POST',headers:{'Content-Type':'application/json','X-Monitor-Token':monitorToken||''},body:JSON.stringify({path:_fmEditPath,content:content})})
     .then(function(r){return r.json();}).then(function(res){ if(res.ok) toast('✅ 已保存'); else toast(res.error||'保存失败','error'); });
 }
 function fmClosePreview(){ document.getElementById('fmPreview').style.display='none'; _fmEditPath=''; }
@@ -7567,19 +7614,19 @@ function fmNewFile(){
   var name=prompt('新建文件名：');
   if(!name) return;
   var path=_fmCwd+'/'+name;
-  fetch(apiUrl('/api/files/write'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:path,content:''})})
+  fetch(apiUrl('/api/files/write'),{method:'POST',headers:{'Content-Type':'application/json','X-Monitor-Token':monitorToken||''},body:JSON.stringify({path:path,content:''})})
     .then(function(r){return r.json();}).then(function(res){ if(res.ok){ toast('✅ 已创建'); fmRefresh(); } else toast(res.error||'创建失败','error'); });
 }
 function fmNewDir(){
   var name=prompt('新建目录名：');
   if(!name) return;
   var path=_fmCwd+'/'+name;
-  fetch(apiUrl('/api/files/mkdir'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:path})})
+  fetch(apiUrl('/api/files/mkdir'),{method:'POST',headers:{'Content-Type':'application/json','X-Monitor-Token':monitorToken||''},body:JSON.stringify({path:path})})
     .then(function(r){return r.json();}).then(function(res){ if(res.ok){ toast('✅ 目录已创建'); fmRefresh(); } else toast(res.error||'创建失败','error'); });
 }
 function fmDelete(path){
   if(!confirm('确定删除？\n'+path)) return;
-  fetch(apiUrl('/api/files?path='+encodeURIComponent(path)),{method:'DELETE'})
+  fetch(apiUrl('/api/files?path='+encodeURIComponent(path)),{method:'DELETE',headers:monitorToken?{'X-Monitor-Token':monitorToken}:{}})
     .then(function(r){return r.json();}).then(function(res){ if(res.ok){ toast('🗑 已删除'); fmRefresh(); } else toast(res.error||'删除失败','error'); });
 }
 
@@ -8269,7 +8316,7 @@ function forkMsg(btn){
   fetch(apiUrl('/api/sessions'), { method:'POST', headers:monitorToken?{'X-Monitor-Token':monitorToken}:{} })
     .then(function(r){ return r.json(); })
     .then(function(s){
-      _sessions.unshift(s);
+      _sessions.unshift(s); snapshotCurrentBody();
       currentSession = s.id;
       setSessionAgent(s.id, currentAgent || 'default');
       _applyPendingModel(s.id);
@@ -8335,7 +8382,7 @@ function startRoundtable(){
     .then(function(r){ return r.json(); })
     .then(function(s){
       _rtState = { active:true, agents:agents, rounds:rounds, currentRound:0, history:[], sessionId:s.id, stopped:false, ended:false };
-      _sessions.unshift(s); currentSession = s.id;
+      _sessions.unshift(s); snapshotCurrentBody(); currentSession = s.id;
       setSessionAgent(s.id, 'team');
       _applyPendingModel(s.id);
       _openTabs.push(s.id); persistTabs();
@@ -8364,7 +8411,19 @@ function rtSend(userText){
   condenseChatBody();
   _rtState.history.push({ role:'user', name:'用户', content:userText });
   _rtState.currentRound = 0;
+  // v1.0.1.2：圆桌计入流式状态——此前 curStreaming()/_tabStreaming 均不感知圆桌，
+  // 发送按钮显示可停止但点击走普通发送；现与普通流式一致
+  _tabStreaming[_rtState.sessionId] = true; renderSessionTabs();
   rtNextRound();
+}
+/* 圆桌流式收尾：清除标记与连接（手动停止/总结完成/出错时调用） */
+function rtStreamDone(){
+  var _rsid = _rtState && _rtState.sessionId;
+  if(!_rsid) return;
+  _tabStreaming[_rsid] = false;
+  delete _tabWs[_rsid]; delete _tabAbort[_rsid];
+  renderSessionTabs();
+  setSendState(curStreaming());
 }
 
 function rtNextRound(){
@@ -8375,10 +8434,14 @@ function rtNextRound(){
     rtSummarize();
     return;
   }
-  var body=document.getElementById('chatBody');
-  var divider=document.createElement('div'); divider.className='rt-divider';
-  divider.textContent='第 '+_rtState.currentRound+' / '+_rtState.rounds+' 轮';
-  body.appendChild(divider); body.scrollTop=body.scrollHeight;
+  if(_rtState.sessionId === currentSession){   // v1.0.1.2：切走后轮次继续，但分隔线不写入当前视图
+    var body=document.getElementById('chatBody');
+    if(body){
+      var divider=document.createElement('div'); divider.className='rt-divider';
+      divider.textContent='第 '+_rtState.currentRound+' / '+_rtState.rounds+' 轮';
+      body.appendChild(divider); body.scrollTop=body.scrollHeight;
+    }
+  }
   rtAgentSpeak(0);
 }
 
@@ -8392,12 +8455,14 @@ function rtAgentSpeak(idx){
   }
   var agent=agents[idx];
   var body=document.getElementById('chatBody');
-  // 状态条：Agent 发言中（圆桌长任务期间始终有工作反馈）
-  genBarShow('thinking', agent.name + ' 正在发言');
-  // 显示“正在发言”状态
-  var statusDiv=document.createElement('div'); statusDiv.className='rt-status'; statusDiv.id='rtStatus';
-  statusDiv.innerHTML='<span class="rt-pulse"></span>'+agent.emoji+' '+esc(agent.name)+' 正在发言…';
-  body.appendChild(statusDiv); body.scrollTop=body.scrollHeight;
+  if(_rtState.sessionId === currentSession && body){   // v1.0.1.2：切走后发言照常进行，状态提示不写入当前视图
+    // 状态条：Agent 发言中（圆桌长任务期间始终有工作反馈）
+    genBarShow('thinking', agent.name + ' 正在发言');
+    // 显示“正在发言”状态
+    var statusDiv=document.createElement('div'); statusDiv.className='rt-status'; statusDiv.id='rtStatus';
+    statusDiv.innerHTML='<span class="rt-pulse"></span>'+agent.emoji+' '+esc(agent.name)+' 正在发言…';
+    body.appendChild(statusDiv); body.scrollTop=body.scrollHeight;
+  }
 
   // 构建 system prompt
   var sys = '【圆桌讨论模式】\n' +
@@ -8416,12 +8481,15 @@ function rtAgentSpeak(idx){
   var contextMsg = rtBuildContext(300000);
   contextMsg += '现在请你（' + agent.name + '）发言。';
 
+  // v1.0.1.2 前台守卫：用户切走会话后，圆桌轮转继续（业务不受影响），
+  // 但消息气泡/状态条只写入「圆桌会话仍是当前会话」时的 live DOM，防止串台到用户正在看的会话
+  var rtFg = function(){ return _rtState.sessionId === currentSession; };
   // 创建消息气泡
   var asst=document.createElement('div'); asst.className='msg assistant rt-agent';
   asst.innerHTML='<div class="rt-speaker"><span class="rt-sp-emoji">'+agent.emoji+'</span>'+esc(agent.name)+'</div>' +
     '<div class="msg-bubble"><div class="md-text"><span class="cursor-blink">|</span></div></div>' +
     '<div class="msg-meta">'+esc(agent.name)+' · '+fmtDateTime(Date.now())+'</div>';
-  body.appendChild(asst); body.scrollTop=body.scrollHeight;
+  if(rtFg()){ body.appendChild(asst); body.scrollTop=body.scrollHeight; }
   var mdEl=asst.querySelector('.md-text');
   var fullText='';
 
@@ -8431,31 +8499,36 @@ function rtAgentSpeak(idx){
     system: sys,
     model: agent.model || undefined
   }, {
-    onDelta: function(d){ _genLastEventTs=Date.now(); fullText+=d; mdEl.innerHTML=renderMarkdown(fullText,true); body.scrollTop=body.scrollHeight; },
+    onDelta: function(d){ _genLastEventTs=Date.now(); fullText+=d; if(!rtFg()) return; mdEl.innerHTML=renderMarkdown(fullText,true); body.scrollTop=body.scrollHeight; },
     onTool: function(tp){
       // 圆桌同样实时同步状态条：Agent/写代码/搜索等按工具类型显示
       _genLastEventTs=Date.now();
+      if(!rtFg()) return;
       var _gs = genToolState(tp.tool);
       genBarShow(_gs.icon, _gs.text);
     },
-    onReasoning: function(){ _genLastEventTs=Date.now(); genBarShow('reasoning','正在思考'); },
-    onInfo: function(){ _genLastEventTs=Date.now(); genBarShow('thinking','正在思考'); },
+    onReasoning: function(){ _genLastEventTs=Date.now(); if(!rtFg()) return; genBarShow('reasoning','正在思考'); },
+    onInfo: function(){ _genLastEventTs=Date.now(); if(!rtFg()) return; genBarShow('thinking','正在思考'); },
     onError: function(err){
-      genBarDone('error','回复出错');
-      mdEl.innerHTML='<span class="error-text">⚠ '+esc(err)+'</span>';
+      if(rtFg()){
+        genBarDone('error','回复出错');
+        mdEl.innerHTML='<span class="error-text">⚠ '+esc(err)+'</span>';
+      }
       if(_rtState.stopped) return;
       rtAfterAgent(idx);
     },
     onDone: function(stoppedByUser){
-      if(_rtState.stopped){ genBarDone('stopped','已停止'); return; }
+      if(_rtState.stopped){ if(rtFg()) genBarDone('stopped','已停止'); return; }
       if(stoppedByUser){
         // 用户点击停止按钮：终止整场圆桌，不再轮转下一个 Agent
         rtStopRoundtable('⏹ 已手动停止圆桌讨论');
         return;
       }
-      genBarDone('done','回复完成');
-      mdEl.innerHTML=renderMarkdown(fullText);
-      condenseChatBody();
+      if(rtFg()){
+        genBarDone('done','回复完成');
+        mdEl.innerHTML=renderMarkdown(fullText);
+        condenseChatBody();
+      }
       _rtState.history.push({ role:'assistant', name:agent.name, emoji:agent.emoji, content:fullText });
       // 共识检测：某 Agent 明确表示达成共识 → 提前结束并自动出总结
       if(rtCheckConsensus(fullText)){
@@ -8516,14 +8589,17 @@ function rtCheckConsensus(text){
 function rtStopRoundtable(reason){
   if(_rtState.ended) return;
   _rtState.ended = true; _rtState.stopped = true;
+  rtStreamDone();   // v1.0.1.2：清除圆桌流式标记（此前停止后按钮/标记状态残留）
   var st = document.getElementById('rtStatus'); if(st) st.remove();
-  var body = document.getElementById('chatBody');
-  if(body){
-    var d = document.createElement('div'); d.className = 'rt-divider';
-    d.textContent = reason || '⏹ 圆桌讨论已停止';
-    body.appendChild(d); body.scrollTop = body.scrollHeight;
+  if(_rtState.sessionId === currentSession){
+    var body = document.getElementById('chatBody');
+    if(body){
+      var d = document.createElement('div'); d.className = 'rt-divider';
+      d.textContent = reason || '⏹ 圆桌讨论已停止';
+      body.appendChild(d); body.scrollTop = body.scrollHeight;
+    }
+    genBarDone('stopped', '已停止');
   }
-  genBarDone('stopped', '已停止');
 }
 
 /* 共识达成：提前结束所有轮次，自动进入主持人总结 */
@@ -8531,25 +8607,29 @@ function rtEndEarly(){
   if(_rtState.ended) return;
   _rtState.ended = true; _rtState.stopped = true;
   var st = document.getElementById('rtStatus'); if(st) st.remove();
-  var body = document.getElementById('chatBody');
-  if(body){
-    var d = document.createElement('div'); d.className = 'rt-divider';
-    d.textContent = '✅ 讨论已达成共识，提前结束（共 ' + _rtState.currentRound + ' 轮）';
-    body.appendChild(d); body.scrollTop = body.scrollHeight;
+  if(_rtState.sessionId === currentSession){
+    var body = document.getElementById('chatBody');
+    if(body){
+      var d = document.createElement('div'); d.className = 'rt-divider';
+      d.textContent = '✅ 讨论已达成共识，提前结束（共 ' + _rtState.currentRound + ' 轮）';
+      body.appendChild(d); body.scrollTop = body.scrollHeight;
+    }
   }
   setTimeout(rtSummarize, 800);
 }
 
 function rtSummarize(){
+  var rtFg = function(){ return _rtState.sessionId === currentSession; };   // v1.0.1.2：切走后不写前台视图，总结照常生成
   var body=document.getElementById('chatBody');
-  var divider=document.createElement('div'); divider.className='rt-divider';
-  divider.textContent='📝 综合总结';
-  body.appendChild(divider); body.scrollTop=body.scrollHeight;
+  if(rtFg()){
+    var divider=document.createElement('div'); divider.className='rt-divider';
+    divider.textContent='📝 综合总结';
+    body.appendChild(divider); body.scrollTop=body.scrollHeight;
+  }
 
   var statusDiv=document.createElement('div'); statusDiv.className='rt-status'; statusDiv.id='rtStatus';
   statusDiv.innerHTML='<span class="rt-pulse"></span>📝 正在生成综合方案…';
-  body.appendChild(statusDiv); body.scrollTop=body.scrollHeight;
-  genBarShow('generating','主持人正在生成综合方案');
+  if(rtFg()){ body.appendChild(statusDiv); body.scrollTop=body.scrollHeight; genBarShow('generating','主持人正在生成综合方案'); }
 
   // 同样使用截断上下文（主持人总结容量放宽到 40 万字符，防 400）
   var summaryMsg = rtBuildContext(400000);
@@ -8559,7 +8639,7 @@ function rtSummarize(){
   asst.innerHTML='<div class="rt-speaker"><span class="rt-sp-emoji">📝</span>主持人 · 综合总结</div>' +
     '<div class="msg-bubble" style="border-left-color:#10b981"><div class="md-text"><span class="cursor-blink">|</span></div></div>' +
     '<div class="msg-meta">综合方案 · '+fmtDateTime(Date.now())+'</div>';
-  body.appendChild(asst); body.scrollTop=body.scrollHeight;
+  if(rtFg()){ body.appendChild(asst); body.scrollTop=body.scrollHeight; }
   var mdEl=asst.querySelector('.md-text');
   var fullText='';
 
@@ -8568,23 +8648,26 @@ function rtSummarize(){
     message: summaryMsg,
     system: '你是圆桌讨论的主持人，负责综合所有参与者的发言给出最终方案。请客观、全面、结构化地总结。'
   }, {
-    onDelta: function(d){ _genLastEventTs=Date.now(); fullText+=d; mdEl.innerHTML=renderMarkdown(fullText,true); body.scrollTop=body.scrollHeight; },
-    onTool: function(tp){ _genLastEventTs=Date.now(); var _gs=genToolState(tp.tool); genBarShow(_gs.icon,_gs.text); },
-    onReasoning: function(){ _genLastEventTs=Date.now(); genBarShow('reasoning','正在思考'); },
-    onInfo: function(){ _genLastEventTs=Date.now(); genBarShow('thinking','正在思考'); },
-    onError: function(err){ _rtState.ended=true; _rtState.stopped=true; genBarDone('error','回复出错'); mdEl.innerHTML='<span class="error-text">⚠ '+esc(err)+'</span>'; var st=document.getElementById('rtStatus'); if(st) st.remove(); },
+    onDelta: function(d){ _genLastEventTs=Date.now(); fullText+=d; if(!rtFg()) return; mdEl.innerHTML=renderMarkdown(fullText,true); body.scrollTop=body.scrollHeight; },
+    onTool: function(tp){ _genLastEventTs=Date.now(); if(!rtFg()) return; var _gs=genToolState(tp.tool); genBarShow(_gs.icon,_gs.text); },
+    onReasoning: function(){ _genLastEventTs=Date.now(); if(!rtFg()) return; genBarShow('reasoning','正在思考'); },
+    onInfo: function(){ _genLastEventTs=Date.now(); if(!rtFg()) return; genBarShow('thinking','正在思考'); },
+    onError: function(err){ _rtState.ended=true; _rtState.stopped=true; rtStreamDone(); if(rtFg()){ genBarDone('error','回复出错'); mdEl.innerHTML='<span class="error-text">⚠ '+esc(err)+'</span>'; } var st=document.getElementById('rtStatus'); if(st) st.remove(); },
     onDone: function(stoppedByUser){
       _rtState.ended=true; _rtState.stopped=true;
-      if(stoppedByUser){ genBarDone('stopped','已停止'); var st1=document.getElementById('rtStatus'); if(st1) st1.remove(); return; }
-      genBarDone('done','圆桌讨论完成');
-      mdEl.innerHTML=renderMarkdown(fullText);
-      condenseChatBody();
+      rtStreamDone();
       var st=document.getElementById('rtStatus'); if(st) st.remove();
-      var done=document.createElement('div'); done.className='rt-divider';
-      done.textContent='✅ 圆桌讨论结束';
-      body.appendChild(done); body.scrollTop=body.scrollHeight;
+      if(stoppedByUser){ if(rtFg()) genBarDone('stopped','已停止'); return; }
+      if(rtFg()){
+        genBarDone('done','圆桌讨论完成');
+        mdEl.innerHTML=renderMarkdown(fullText);
+        condenseChatBody();
+        var done=document.createElement('div'); done.className='rt-divider';
+        done.textContent='✅ 圆桌讨论结束';
+        body.appendChild(done); body.scrollTop=body.scrollHeight;
+        toast('✅ 圆桌讨论完成');
+      }
       _rtState.history.push({ role:'assistant', name:'主持人', content:fullText });
-      toast('✅ 圆桌讨论完成');
       loadSessions();
     }
   });
@@ -8669,7 +8752,7 @@ function wsPickerRefresh(){
     var dirs = (res.items||[]).filter(function(i){ return i.type==='dir'; });
     if(!dirs.length){ listEl.innerHTML='<div class="empty-state">暂无子目录（可点「+目录」新建）</div>'; return; }
     listEl.innerHTML = dirs.map(function(d){
-      return '<div class="ws-file-item" onclick="wsPickerOpen(\''+esc(d.name).replace(/'/g,"\\'")+'\')" style="cursor:pointer">' +
+      return '<div class="ws-file-item" onclick="wsPickerOpen(\''+esc(jsq(d.name))+'\')" style="cursor:pointer">' +
         '<span class="ws-file-icon">📁</span><span class="ws-file-name">'+esc(d.name)+'</span></div>';
     }).join('');
   });
@@ -8684,7 +8767,7 @@ function wsPickerUp(){
 function wsPickerNewDir(){
   var name=prompt('新建目录名：');
   if(!name || !name.trim()) return;
-  fetch(apiUrl('/api/files/mkdir'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path: _wsPicker.cwd.replace(/\/$/,'') + '/' + name.trim()})})
+  fetch(apiUrl('/api/files/mkdir'),{method:'POST',headers:{'Content-Type':'application/json','X-Monitor-Token':monitorToken||''},body:JSON.stringify({path: _wsPicker.cwd.replace(/\/$/,'') + '/' + name.trim()})})
     .then(function(r){return r.json();}).then(function(res){ if(res.ok){ toast('✅ 目录已创建'); wsPickerRefresh(); } else toast(res.error||'创建失败','error'); });
 }
 function wsPickerSelect(){
@@ -8704,7 +8787,7 @@ function createNewSession(){
   fetch(apiUrl('/api/sessions'), { method:'POST', headers:monitorToken?{'X-Monitor-Token':monitorToken}:{}, body:JSON.stringify({agent:agent,model:model,workspace:workspace}) })
     .then(function(r){return r.json();})
     .then(function(s){
-      _sessions.unshift(s);
+      _sessions.unshift(s); snapshotCurrentBody();
       currentSession=s.id;
       setSessionAgent(s.id, agent||'default');
       _applyPendingModel(s.id);
@@ -8781,7 +8864,7 @@ function _setSendBtnMode(btn, mode){
   }
 }
 function onSendOrStop(){
-  if(_msgState.streaming){
+  if(curStreaming()){
     // 流式回复中：已输入内容 = 发送纠偏（redirect）；未输入 = 停止生成
     var ta=document.getElementById('chatInput');
     if(ta && ta.value.trim()){ sendChat(); return; }
@@ -8855,7 +8938,7 @@ function genBarDone(mode, text, holdMs){
   setSendState(false);
   // 完成状态停留 holdMs 后整条隐藏（AI 空闲时状态条不出现）
   setTimeout(function(){
-    if(_msgState.streaming) return;
+    if(curStreaming()) return;
     var b2=document.getElementById('genBar'); if(!b2) return;
     b2.classList.remove('streaming');
     var tm2=document.getElementById('genTimer'); if(tm2) tm2.style.display='none';
@@ -8867,7 +8950,7 @@ function genBarDone(mode, text, holdMs){
 function autoResize(t){
   t.style.height='auto'; t.style.height=t.scrollHeight+'px';
   var btn=document.getElementById('sendBtn'); if(!btn) return;
-  if(_msgState.streaming){
+  if(curStreaming()){
     _setSendBtnMode(btn, t.value.trim() ? 'send' : 'stop');   // 流式：有输入=发送纠偏，无输入=停止
   } else {
     btn.disabled=!t.value.trim() && _pendingAttachments.length===0;
@@ -8886,7 +8969,7 @@ function sendChat(){
   var text=ta.value.trim();
   if(!text && _pendingAttachments.length===0) return;
   ta.value=''; ta.style.height='auto';
-  var btn=document.getElementById('sendBtn'); if(btn && !_msgState.streaming) btn.disabled=true;
+  var btn=document.getElementById('sendBtn'); if(btn && !curStreaming()) btn.disabled=true;
   if(text.charAt(0)==='/'){ handleSlashCommand(text); return; }
   // 「记住」指令：把用户要求记住的内容自动写入记忆 notes.md（自动沉淀）
   var _rem = text.match(/(?:请记住|记住|记下来|记住：|记住:)\s*(.{3,})/);
@@ -8899,7 +8982,8 @@ function sendChat(){
   // 圆桌讨论模式
   if(_rtState.active && currentSession===_rtState.sessionId){ rtSend(text); return; }
   // 流式回复中发送 = redirect 中途纠偏（网关 busy follow-up 自动调用 agent.redirect，保留当前工作状态）
-  if(_msgState.streaming){
+  // v1.0.1.2：只看「当前会话」是否在流式——后台其他会话流式中，当前会话发消息应正常发送而非纠偏
+  if(curStreaming()){
     _pendingRedirect = true;   // 供 sendRaw 标记用户消息为「纠偏」
     toast('🎯 已发送纠偏（redirect）：AI 将结合新要求调整方向');
     sendRaw(text);
@@ -9039,7 +9123,7 @@ function sendRaw(text){
     if (_teamOn || _wfOn) { ensureAgent('team', { name: _ext.team_name || _ext.workflow.name || '我的团队', icon: _wfOn ? '⚙️' : '👥' }); currentAgent = 'team'; }
     fetch(apiUrl('/api/sessions'), { method:'POST', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
       .then(function(r){ return r.json(); })
-      .then(function(s){ _sessions.unshift(s); currentSession=s.id; setSessionAgent(s.id, _aid); _applyPendingModel(s.id); _openTabs.push(s.id); persistTabs(); renderSessionTabs(); renderRail(); updateHeader(); doStream(); })
+      .then(function(s){ _sessions.unshift(s); snapshotCurrentBody(); currentSession=s.id; setSessionAgent(s.id, _aid); _applyPendingModel(s.id); _openTabs.push(s.id); persistTabs(); renderSessionTabs(); renderRail(); updateHeader(); doStream(); })
       .catch(function(){ toast('创建会话失败'); mdEl.textContent='⚠ 无法创建会话'; });
   } else {
     doStream();
@@ -9047,6 +9131,29 @@ function sendRaw(text){
 
   function doStream(){
     var sid = currentSession;  // 捕获：本会话的 sid（后台流式继续时切换不影响这里的 sid）
+    // 稳定节点 id：切走→切回时快照恢复出的是「同 id 的新节点副本」，后台回调据此重新找到 live 节点无缝续写
+    var msgId = 'genMsg-' + sid + '-' + (++_genMsgSeq);
+    var mySeq = (_tabStreamSeq[sid] = (_tabStreamSeq[sid] || 0) + 1);   // 同会话并发流（纠偏）：仅最新流有权清除流式标记
+    try { asst.id = msgId; } catch (e) {}
+    /* 前台判定 + 重绑定：本会话仍为当前激活会话且流式消息节点在 live DOM 中时返回该节点；
+       切走后节点已 detach（写入不可见）；切回后快照恢复出同 id 副本，此处把闭包内捕获的
+       asst/mdEl/toolList 等引用重新指向 live 副本，后续流式内容继续实时渲染。
+       v1.0.1.2：后台流式一律不写共享 chatBody / 状态条 / 快照缓存（此前会把当前会话的 DOM
+       写进后台会话的 _chatHTML 缓存造成「串台」，并不停把用户正在读的视图强滚到底部）。 */
+    function fgRebind(){
+      if(sid !== currentSession) return null;
+      var el = document.getElementById(msgId);
+      if(!el || !el.isConnected) return null;
+      if(asst !== el){
+        asst = el;
+        mdEl = el.querySelector('.md-text');
+        toolBox = el.querySelector('.tool-calls');
+        toolList = el.querySelector('.tool-list');
+        toolSummary = el.querySelector('.tool-summary');
+        infoEl = el.querySelector('.chat-info');
+      }
+      return el;
+    }
     _chatHTML[sid] = _chatHTML[sid] || '';  // 初始化缓存（防止首次流式就被清空）
     _tabStreaming[sid] = true; renderSessionTabs();
     genBarShow('thinking','正在思考');
@@ -9078,18 +9185,22 @@ function sendRaw(text){
       onDelta: function(d){
         fullText += d;
         _genLastEventTs = Date.now();
+        var fg = !!fgRebind();   // 前台：本会话是当前激活会话且消息节点在 live DOM
         // 第一次收到内容：若无运行中工具则状态条切到“正在回复”（工具执行中保持工具状态）
-        if(!_genDeltaSeen && !Object.keys(_genToolRunningIds).length){ _genDeltaSeen=true; genBarShow('generating','正在回复'); }
+        if(!_genDeltaSeen && !Object.keys(_genToolRunningIds).length && fg){ _genDeltaSeen=true; genBarShow('generating','正在回复'); }
         else _genDeltaSeen = true;
-        mdEl.innerHTML = renderMarkdown(fullText, true); body.scrollTop=body.scrollHeight; _chatHTML[sid] = body.innerHTML;
-        // 流式语音朗读：自动朗读开启时边生成边逐句朗读（首个 delta 打开 WS，增量持续喂给服务端按句合成）
-        if(localStorage.getItem('fnos-voice-autoplay') === '1'){
-          if(!_voiceStream.active){ _voiceStreamOpen(); }
-          _voiceStreamFeed(d);
+        if(fg){
+          mdEl.innerHTML = renderMarkdown(fullText, true); body.scrollTop=body.scrollHeight; _chatHTML[sid] = body.innerHTML;
+          // 流式语音朗读：自动朗读开启时边生成边逐句朗读（首个 delta 打开 WS，增量持续喂给服务端按句合成）
+          if(localStorage.getItem('fnos-voice-autoplay') === '1'){
+            if(!_voiceStream.active){ _voiceStreamOpen(); }
+            _voiceStreamFeed(d);
+          }
         }
       },
       onReasoning: function(r){
         _genLastEventTs = Date.now();
+        if(!fgRebind()) return;
         // 推理模型思考过程：无运行中工具时显示思考中（工具执行中保持工具状态）
         if(!Object.keys(_genToolRunningIds).length) genBarShow('reasoning','正在思考');
         var rb = asst.querySelector('.reasoning-block');
@@ -9107,26 +9218,28 @@ function sendRaw(text){
         // 状态条与工具执行实时同步：按工具类型显示（Agent/写代码/搜索/浏览…），全部完成→恢复思考/回复
         _genLastEventTs = Date.now();
         if(tp.tool && _genToolUsed.indexOf(tp.tool) < 0) _genToolUsed.push(tp.tool);   // 收集技能/工具（自动沉淀）
+        var fg = !!fgRebind();
         var _running = !(tp.status==='done'||tp.status==='completed'||tp.status==='finish'||tp.status==='finished');
         var _tid = tp.toolCallId || tp.tool || 'tool';
         if(_running){
           if(_genToolResumeTimer){ clearTimeout(_genToolResumeTimer); _genToolResumeTimer=null; }
           _genToolRunningIds[_tid] = true;
-          var _gs = genToolState(tp.tool);
-          genBarShow(_gs.icon, _gs.text);
+          if(fg){ var _gs = genToolState(tp.tool); genBarShow(_gs.icon, _gs.text); }
         } else {
           delete _genToolRunningIds[_tid];
           if(!Object.keys(_genToolRunningIds).length && !_genToolResumeTimer){
             // 全部工具完成：延迟恢复，避免连续工具间闪烁
             _genToolResumeTimer = setTimeout(function(){
               _genToolResumeTimer = null;
-              if(!_msgState.streaming) return;  // 已停止/结束：不重新显示
+              if(!_tabStreaming[sid]) return;  // 已停止/结束：不重新显示
               if(Object.keys(_genToolRunningIds).length) return;  // 期间又有新工具启动
+              if(!fgRebind()) return;  // 已切到后台：不动共享状态条
               if(_genDeltaSeen) genBarShow('generating','正在回复');
               else genBarShow('thinking','正在思考');
             }, 300);
           }
         }
+        if(!fg) return;   // 后台流式：不写前台 DOM（工具卡片随切回时的快照/服务端消息恢复）
         // 技能调用渲染为 chip（Issue #9），不占完整工具卡片
         if(tp.skill || (tp.tool && /skill/i.test(tp.tool))){
           var sName = tp.toolZh || tp.name || tp.tool || '技能';
@@ -9141,13 +9254,20 @@ function sendRaw(text){
         }
         var id = tp.toolCallId || tp.tool || 'tool';
         var card = toolCards[id];
-        if(!card){
+        if((!card || !card.isConnected) && tp.toolCallId){
+          // v1.0.1.2：切走→切回后，快照恢复出的卡片已挂在 live DOM（同 data-tid）——优先复用，避免同屏出现两张同 ID 卡
+          var _live = toolList.querySelector('.tool-call[data-tid="'+tp.toolCallId+'"]');
+          if(_live){ card = _live; toolCards[id] = card; }
+        }
+        if(!card || !card.isConnected){
+          // 首次创建，或旧卡片已 detach 且 live DOM 中无同 ID 卡：在 live 节点下重建
+          var isNew = !card;
           card = document.createElement('div');
           card.className = 'tool-call';
           if(tp.toolCallId) card.setAttribute('data-tid', tp.toolCallId);
           toolList.appendChild(card);
           toolCards[id] = card;
-          toolCount++;
+          if(isNew) toolCount++;
         }
         // 同一工具可能多次推送事件（start → done → result），按最新状态重绘
         var running = !(tp.status==='done'||tp.status==='completed'||tp.status==='finish'||tp.status==='finished');
@@ -9178,6 +9298,7 @@ function sendRaw(text){
       onInfo: function(i){
         if(!i) return;
         _genLastEventTs = Date.now();
+        if(!fgRebind()) return;
         // 重连等信息同步到状态条（图标 🔄）
         if(/重连/i.test(String(i)) && !Object.keys(_genToolRunningIds).length) genBarShow('retry','正在重连…');
         infoEl.innerHTML = '<span class="info-dot"></span>'+escapeHtml(i);
@@ -9187,6 +9308,7 @@ function sendRaw(text){
       },
       onUsage: function(u){
         if(!u) return;
+        if(!fgRebind()) return;
         var meta = asst.querySelector('.msg-meta');
         if(meta){
           var t = (u.total_tokens!=null) ? u.total_tokens
@@ -9194,39 +9316,52 @@ function sendRaw(text){
           meta.textContent = chatSenderName()+' · '+fmtDateTime(Date.now())+' · ' + t + ' tokens';
         }
       },
-      onError: function(err){ var _raw = String(err||''); var _needCfg = /No inference provider configured/i.test(_raw); var _html = _needCfg ? '⚠ 尚未配置模型服务：请先到「模型」页添加模型供应商并填写 API Key。<br><span style="font-size:11px;opacity:.8">（网关返回：'+esc(_raw)+'）</span>' : '⚠ '+esc(_raw); mdEl.innerHTML = '<span class="error-text">'+_html+'</span>' + (_needCfg ? '<div style="margin-top:8px"><button onclick="switchPage(\'models\')" style="padding:5px 12px;border-radius:8px;border:1px solid var(--red);background:transparent;color:var(--red);cursor:pointer;font-size:12px">去配置模型 →</button></div>' : ''); if(_needCfg) renderConfigBanner(); genBarDone('error','回复出错'); _tabStreaming[sid]=false; renderSessionTabs(); _chatHTML[sid] = body.innerHTML; _voiceStreamStop(); },
-      onDone: function(aborted){
-        _tabStreaming[sid]=false; renderSessionTabs();
-        if(aborted) _voiceStreamStop();
-        mdEl.innerHTML = renderMarkdown(fullText) + (aborted ? ' <em>(已停止)</em>' : '');
-        infoEl.style.display = 'none';
-        // 生成状态条：显示“回答完成 / 已停止”，短暂停留后恢复默认
-        genBarDone(aborted?'stopped':'done', aborted?'已停止':'回答完成');
-        // 完成后折叠工具区（Issue #8）；若仍有运行中的工具则保持展开（除非「始终折叠」开启）
-        if(toolBox){
-          var anyRunning = toolList.querySelector('.tool-call.running');
-          var _ch2 = (PV.Store.load().chat) || {};
-          toolBox.setAttribute('data-collapsed','true'); updateToolSummary(); // v0.21.103: 完成后始终折叠
+      onError: function(err){
+        var _raw = String(err||''); var _needCfg = /No inference provider configured/i.test(_raw);
+        if(_tabStreamSeq[sid] === mySeq){ _tabStreaming[sid]=false; renderSessionTabs(); }   // 旧流收尾不清新流的标记
+        if(fgRebind()){
+          var _html = _needCfg ? '⚠ 尚未配置模型服务：请先到「模型」页添加模型供应商并填写 API Key。<br><span style="font-size:11px;opacity:.8">（网关返回：'+esc(_raw)+'）</span>' : '⚠ '+esc(_raw);
+          mdEl.innerHTML = '<span class="error-text">'+_html+'</span>' + (_needCfg ? '<div style="margin-top:8px"><button onclick="switchPage(\'models\')" style="padding:5px 12px;border-radius:8px;border:1px solid var(--red);background:transparent;color:var(--red);cursor:pointer;font-size:12px">去配置模型 →</button></div>' : '');
+          genBarDone('error','回复出错');
+          _chatHTML[sid] = body.innerHTML;
         }
-        hideScrollBtn();
-        _msgState.streaming=false; _msgState.abortCtrl=null;
-        // 添加操作按钮（播放/引用/Fork）
-        asst.setAttribute('data-content', fullText.replace(/\n/g,'&#10;').replace(/"/g,'&quot;'));
-        var actBar=document.createElement('div'); actBar.className='msg-actions';
-        actBar.innerHTML='<button class="msg-act-btn" onclick="speakMsg(this)" title="语音播放"><svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>播放</button>' +
-          '<button class="msg-act-btn" onclick="quoteMsg(this)" title="引用回复"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>引用</button>' +
-          '<button class="msg-act-btn" onclick="forkMsg(this)" title="Fork 新话题"><svg viewBox="0 0 24 24"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v1a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9"/><path d="M12 12v3"/></svg>Fork</button>';
-        asst.insertBefore(actBar, asst.querySelector('.msg-meta'));
-        // 自动朗读：流式朗读已激活则发 done 收尾（边生成已边朗读完，不重复整段）；未激活回退整段朗读
-        if(!aborted && fullText && localStorage.getItem('fnos-voice-autoplay') === '1'){
-          if(_voiceStream.active){ _voiceStreamDone(); }
-          else {
-            var _spkBtn = actBar.querySelector('.msg-act-btn');
-            if(_spkBtn){ setTimeout(function(){ try{ speakMsg(_spkBtn); }catch(e){} }, 350); }
+        if(_needCfg) renderConfigBanner();
+        _voiceStreamStop();
+      },
+      onDone: function(aborted){
+        if(_tabStreamSeq[sid] === mySeq){ _tabStreaming[sid]=false; renderSessionTabs(); }   // 旧流收尾不清新流的标记（纠偏并发）
+        if(aborted) _voiceStreamStop();
+        var fg = !!fgRebind();
+        if(fg){
+          mdEl.innerHTML = renderMarkdown(fullText) + (aborted ? ' <em>(已停止)</em>' : '');
+          infoEl.style.display = 'none';
+          // 生成状态条：显示“回答完成 / 已停止”，短暂停留后恢复默认
+          genBarDone(aborted?'stopped':'done', aborted?'已停止':'回答完成');
+          // 完成后折叠工具区（Issue #8）；若仍有运行中的工具则保持展开（除非「始终折叠」开启）
+          if(toolBox){
+            toolBox.setAttribute('data-collapsed','true'); updateToolSummary(); // v0.21.103: 完成后始终折叠
+          }
+          hideScrollBtn();
+          // 添加操作按钮（播放/引用/Fork）
+          asst.setAttribute('data-content', fullText.replace(/\n/g,'&#10;').replace(/"/g,'&quot;'));
+          var actBar=document.createElement('div'); actBar.className='msg-actions';
+          actBar.innerHTML='<button class="msg-act-btn" onclick="speakMsg(this)" title="语音播放"><svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>播放</button>' +
+            '<button class="msg-act-btn" onclick="quoteMsg(this)" title="引用回复"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>引用</button>' +
+            '<button class="msg-act-btn" onclick="forkMsg(this)" title="Fork 新话题"><svg viewBox="0 0 24 24"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v1a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9"/><path d="M12 12v3"/></svg>Fork</button>';
+          asst.insertBefore(actBar, asst.querySelector('.msg-meta'));
+          _chatHTML[sid] = body.innerHTML;  // 完成后同步缓存
+          condenseChatBody();
+          // 自动朗读：流式朗读已激活则发 done 收尾（边生成已边朗读完，不重复整段）；未激活回退整段朗读
+          if(!aborted && fullText && localStorage.getItem('fnos-voice-autoplay') === '1'){
+            if(_voiceStream.active){ _voiceStreamDone(); }
+            else {
+              var _spkBtn = actBar.querySelector('.msg-act-btn');
+              if(_spkBtn){ setTimeout(function(){ try{ speakMsg(_spkBtn); }catch(e){} }, 350); }
+            }
           }
         }
-        _chatHTML[sid] = body.innerHTML;  // 完成后同步缓存
-        condenseChatBody();
+        setSendState(curStreaming());   // 按当前会话的流式状态复位按钮（并行多会话互不影响）
+        // 刷新会话列表（标题/计数/排序）——loadSessions 已安全化：不再改写当前视图
         loadSessions();
         // 自动沉淀：本轮使用过的技能/工具写入知识库（技能使用/日期.md）
         if(_genToolUsed && _genToolUsed.length){
@@ -9249,8 +9384,11 @@ function wsChatUrl(sid){
   return proto + '//' + location.host + apiUrl('/api/chat/ws') + '?session_id=' + encodeURIComponent(sid) + '&token=' + encodeURIComponent(monitorToken || '');
 }
 function streamChat(payload, cb){
-  _msgState.streaming = true;
   setSendState(true);   // 发送按钮 → 红色「停止」按钮（点击 onSendOrStop → chatStop 全链路中断）
+  // v1.0.1.2：同会话并发流（纠偏 redirect 会为同一 sid 再开一流）——每流带 owner 标记，
+  // 收尾只清理自己注册的连接/中断句柄，旧流 finish 不再清掉新流的句柄
+  var _sid = payload.session_id;
+  var _owner = 'o' + Date.now() + Math.random().toString(36).slice(2, 8);
   var done = false;
   var ws = null;
   var fallbackTimer = null;
@@ -9262,8 +9400,9 @@ function streamChat(payload, cb){
   function finish(){
     if(done) return; done = true;
     clearTimeout(fallbackTimer);
-    _msgState.streaming = false; _msgState.abortCtrl = null; _msgState.ws = null;
-    setSendState(false);   // 无论何种路径收尾，按钮都复位为发送态（幂等）
+    if(_tabWs[_sid] && _tabWs[_sid]._owner === _owner) delete _tabWs[_sid];
+    if(_tabAbort[_sid] && _tabAbort[_sid]._owner === _owner) delete _tabAbort[_sid];
+    setSendState(curStreaming());   // 按「当前会话」流式状态复位按钮（并行多会话互不干扰）
   }
   function handleMsg(p){
     if(p.keepalive) return;
@@ -9277,8 +9416,8 @@ function streamChat(payload, cb){
   function doFallback(){
     if(done) return;
     console.warn('[Chat] WS fallback to SSE after ' + reconnectAttempts + ' reconnect attempts');
+    finish();                 // v1.0.1.2：先清理 WS 路径的连接记录再降级——原顺序会清掉 SSE 刚设置的 abort 句柄，降级后停止按钮失效
     streamChatSSE(payload, cb);
-    finish();
   }
 
   function tryReconnect(){
@@ -9290,7 +9429,7 @@ function streamChat(payload, cb){
     setTimeout(function(){
       if(done) return;
       try { ws = new WebSocket(wsChatUrl(payload.session_id)); } catch(e){ doFallback(); return; }
-      _msgState.ws = ws;
+      ws._owner = _owner; _tabWs[payload.session_id] = ws;
       var reconnectTimer = setTimeout(function(){
         if(ws && ws.readyState !== WebSocket.OPEN){ try{ ws.close(); }catch(e){} tryReconnect(); }
       }, 10000);
@@ -9339,8 +9478,8 @@ function streamChat(payload, cb){
     if(done) return;
     // 2) 建立 WS 连接取流
     try { ws = new WebSocket(wsChatUrl(payload.session_id)); } catch(e){ doFallback(); return; }
-    _msgState.ws = ws;
-    _msgState.abortCtrl = { abort: function(){ try{ ws.close(1000, 'user stop'); }catch(e){} } };
+    ws._owner = _owner; _tabWs[payload.session_id] = ws;
+    _tabAbort[payload.session_id] = { abort: function(){ try{ ws.close(1000, 'user stop'); }catch(e){} }, _owner: _owner };
 
     // 30 秒内未 open 则降级（从 15s 延长到 30s，给慢网络更多时间）
     fallbackTimer = setTimeout(function(){
@@ -9398,9 +9537,8 @@ function streamChat(payload, cb){
 
 /* SSE 降级路径（fetch 优先，再降 XHR） */
 function streamChatSSE(payload, cb){
-  _msgState.streaming = true;
   var controller = new AbortController();
-  _msgState.abortCtrl = { abort: function(){ try{ controller.abort(); }catch(e){} } };
+  _tabAbort[payload.session_id] = { abort: function(){ try{ controller.abort(); }catch(e){} }, _owner: 'sse' + Date.now() + Math.random().toString(36).slice(2, 8) };
 
   function handleEvent(p){
     if(p.tool_progress) cb.onTool(p.tool_progress);
@@ -9446,7 +9584,7 @@ function streamChatSSE(payload, cb){
 }
 function streamChatXhr(payload, cb){
   var xhr = new XMLHttpRequest();
-  _msgState.abortCtrl = { abort: function(){ try{ xhr.abort(); }catch(e){} } };
+  _tabAbort[payload.session_id] = { abort: function(){ try{ xhr.abort(); }catch(e){} }, _owner: 'xhr' + Date.now() + Math.random().toString(36).slice(2, 8) };
   var buf='', pos=0, done=false;
   function process(){
     var chunk = buf.slice(pos); pos = buf.length; buf += '';
@@ -9481,8 +9619,8 @@ function chatStop(){
   if(currentSession){
     fetch(apiUrl('/api/chat/stop'), { method:'POST', headers:{'Content-Type':'application/json','X-Monitor-Token':monitorToken||''}, body: JSON.stringify({ session_id: currentSession }) }).catch(function(){});
   }
-  if(_msgState.ws){ try{ _msgState.ws.close(1000, 'user stop'); }catch(e){} _msgState.ws=null; }
-  if(_msgState.abortCtrl) _msgState.abortCtrl.abort();
+  if(_tabWs[currentSession]){ try{ _tabWs[currentSession].close(1000, 'user stop'); }catch(e){} delete _tabWs[currentSession]; }
+  if(_tabAbort[currentSession]){ try{ _tabAbort[currentSession].abort(); }catch(e){} delete _tabAbort[currentSession]; }
 }
 
 /* 附件上传（Profile 隔离：profile=当前 Agent，存 profiles/<agent>/uploads/） */
@@ -9700,7 +9838,7 @@ function buildMiniPopupBody(key,d){
     (d.groups||[]).forEach(function(g){
       body+='<div class="cmd-group-title">'+esc(g.title)+'</div>';
       g.commands.forEach(function(c){
-        body+='<div class="cmd-cell" onclick="pickQuick(\''+esc(c.cmd).replace(/\\/g,'\\\\').replace(/'/g,"\\'")+'\')">'+
+        body+='<div class="cmd-cell" onclick="pickQuick(\''+esc(jsq(c.cmd))+'\')">'+
           '<div class="ico">'+c.ico+'</div><div><div class="title">'+esc(c.title)+'</div><div class="sub">'+esc(c.cmd)+'</div></div></div>';
       });
     });
@@ -9768,7 +9906,7 @@ function buildMiniPopupBody(key,d){
       Object.keys(personas).forEach(function(k){
         var p=personas[k];
         var isActive=(_persona===k);
-        body+='<div class="pop-item'+(isActive?' active':'')+'" data-id="'+esc(k)+'" onclick="pickPersonaFromMini(\''+esc(k).replace(/'/g,"\\'")+'\')">' +
+        body+='<div class="pop-item'+(isActive?' active':'')+'" data-id="'+esc(k)+'" onclick="pickPersonaFromMini(\''+esc(jsq(k))+'\')">' +
           '<div class="ico">'+(p.emoji||'🤖')+'</div><div class="txt"><div class="t">'+esc(p.label||k)+'</div><div class="d">'+esc((p.prompt||'').slice(0,40))+(isActive?' · 当前角色':'')+'</div></div><div class="check"></div></div>';
       });
       body+='</div>';
@@ -9914,7 +10052,7 @@ function pickItemExpert(id, el){
     fetch(apiUrl('/api/sessions'), { method:'POST', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
       .then(function(r){ return r.json(); })
       .then(function(s){
-        _sessions.unshift(s);
+        _sessions.unshift(s); snapshotCurrentBody();
         currentSession=s.id; currentAgent=agentId;
         setSessionAgent(s.id, agentId);
         // 新专家分组默认展开，便于立即看到会话
@@ -9953,7 +10091,7 @@ function enterTeamSession(){
     fetch(apiUrl('/api/sessions'), { method:'POST', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
       .then(function(r){ return r.json(); })
       .then(function(s){
-        _sessions.unshift(s);
+        _sessions.unshift(s); snapshotCurrentBody();
         currentSession=s.id; currentAgent=agentId;
         setSessionAgent(s.id, agentId);
         localStorage.setItem('hermes_rail_open_'+agentId, 'true');
@@ -10017,7 +10155,7 @@ function pickWorkflowFromMini(key){
     fetch(apiUrl('/api/sessions'), { method:'POST', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
       .then(function(r){ return r.json(); })
       .then(function(s){
-        _sessions.unshift(s);
+        _sessions.unshift(s); snapshotCurrentBody();
         currentSession=s.id; currentAgent=wfAgentId;
         setSessionAgent(s.id, wfAgentId);
         localStorage.setItem('hermes_rail_open_'+wfAgentId, 'true');
@@ -10166,7 +10304,7 @@ function renderSkillChips(){
   if(!_activeSkills.length){ box.innerHTML=''; box.style.display='none'; return; }
   box.style.display='flex';
   box.innerHTML = _activeSkills.map(function(n){
-    return '<span class="skill-chip" onclick="removeSkill(\''+esc(n).replace(/'/g,"\\'")+'\')">'+esc(n)+' <span class="x">×</span></span>';
+    return '<span class="skill-chip" onclick="removeSkill(\''+esc(jsq(n))+'\')">'+esc(n)+' <span class="x">×</span></span>';
   }).join('');
 }
 function removeSkill(n){
@@ -10288,7 +10426,7 @@ function kbRenderTree(){
           '<div class="kb-children" style="display:'+(open?'block':'none')+'">'+render(it.children||[], depth+1, k)+'</div>';
       } else {
         var active = (_kbCurrent===it.path);
-        html += '<div class="kb-file'+(active?' active':'')+'" data-d="'+depth+'" onclick="kbOpenNote(\''+esc(it.path).replace(/'/g,"\\'")+'\')">📄 <span class="kb-name">'+esc(it.name.replace(/\.md$/i,''))+'</span></div>';
+        html += '<div class="kb-file'+(active?' active':'')+'" data-d="'+depth+'" onclick="kbOpenNote(\''+esc(jsq(it.path))+'\')">📄 <span class="kb-name">'+esc(it.name.replace(/\.md$/i,''))+'</span></div>';
       }
     });
     return html;
@@ -10329,7 +10467,7 @@ function kbViewNote(content, path){
   rendered = rendered.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, function(m, target, label){
     var t=(target||'').trim(), l=(label||t).trim();
     var href=kbFindNotePath(t);
-    return href ? '<a href="#" class="kb-wikilink" onclick="kbOpenNote(\''+esc(href).replace(/'/g,"\\'")+'\');return false;">'+esc(l)+'</a>'
+    return href ? '<a href="#" class="kb-wikilink" onclick="kbOpenNote(\''+esc(jsq(href))+'\');return false;">'+esc(l)+'</a>'
                 : '<span class="kb-wikilink dead">'+esc(l)+'</span>';
   });
   v.innerHTML =
@@ -10397,7 +10535,7 @@ function kbDeleteNote(){
   if(!_kbCurrent) return;
   if(!confirm('确定删除笔记？\n'+_kbCurrent)) return;
   var abs = (_kbRootPath ? _kbRootPath + '/' : '') + _kbCurrent;
-  fetch(apiUrl('/api/files?path='+encodeURIComponent(abs)), { method:'DELETE' })
+  fetch(apiUrl('/api/files?path='+encodeURIComponent(abs)), { method:'DELETE', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
     .then(function(r){ return r.json(); })
     .then(function(j){
       if(j.ok){ toast('🗑 已删除'); _kbCurrent=''; kbLoadTree(); var v=document.getElementById('kbViewer'); if(v) v.innerHTML='<div class="empty-state">选择左侧笔记查看</div>'; }
@@ -10424,7 +10562,7 @@ function kbLoadBacklinks(path){
     function render(){
       el.innerHTML = '<div class="kb-bl-title">🔗 反向链接</div>'+
         (matched.length ? matched.map(function(p){
-          return '<div class="kb-bl-item" onclick="kbOpenNote(\''+esc(p).replace(/'/g,"\\'")+'\')">📄 '+esc(p.replace(/\.md$/i,''))+'</div>';
+          return '<div class="kb-bl-item" onclick="kbOpenNote(\''+esc(jsq(p))+'\')">📄 '+esc(p.replace(/\.md$/i,''))+'</div>';
         }).join('') : '<div style="font-size:12px;color:var(--text3)">暂无反向链接</div>');
     }
     next();
@@ -11678,7 +11816,7 @@ function ensureDefaultSession(){
     .then(function(r){ return r.json(); })
     .then(function(s){
       if(!s || !s.id) return;
-      _sessions.unshift(s);
+      _sessions.unshift(s); snapshotCurrentBody();
       currentSession = s.id;
       try { setSessionAgent(s.id, currentAgent || 'default'); } catch(e){}
       _openTabs.push(s.id); persistTabs();
@@ -12333,7 +12471,7 @@ function openWorkflowTemplateEditor(key){
     '</div>'+
     '<div class="modal-foot" style="padding:12px 16px;display:flex;justify-content:flex-end;gap:8px">'+
     '<button class="btn" onclick="closeWfEdit()">取消</button>'+
-    '<button class="btn primary" onclick="saveWorkflowTemplateEditor(\''+esc(key).replace(/'/g,"\\'")+'\')">保存</button>'+
+    '<button class="btn primary" onclick="saveWorkflowTemplateEditor(\''+esc(jsq(key))+'\')">保存</button>'+
     '</div></div></div>';
   var d=document.createElement('div'); d.innerHTML=html; document.body.appendChild(d.firstChild);
 }
@@ -12500,7 +12638,7 @@ function openBuiltinExpertEditor(slug){
     '</div>'+
     '<div class="modal-foot" style="padding:12px 16px;display:flex;justify-content:flex-end;gap:8px">'+
     '<button class="btn" onclick="closeExpEdit()">取消</button>'+
-    '<button class="btn primary" onclick="saveBuiltinExpertEditor(\''+esc(slug).replace(/'/g,"\\'")+'\')">保存设定</button>'+
+    '<button class="btn primary" onclick="saveBuiltinExpertEditor(\''+esc(jsq(slug))+'\')">保存设定</button>'+
     '</div></div></div>';
   var d=document.createElement('div'); d.innerHTML=html; document.body.appendChild(d.firstChild);
 }
@@ -13071,7 +13209,7 @@ function chatWithPersona(id){
   fetch(apiUrl('/api/sessions'), { method:'POST', headers: monitorToken?{'X-Monitor-Token':monitorToken}:{} })
     .then(function(r){ return r.json(); })
     .then(function(s){
-      _sessions.unshift(s);
+      _sessions.unshift(s); snapshotCurrentBody();
       currentSession=s.id; currentAgent=agentId;
       setSessionAgent(s.id, agentId);
       localStorage.setItem('hermes_rail_open_'+agentId,'true');
@@ -13882,7 +14020,7 @@ function renderLearning(){
       var catHtml = '<span class="learn-cat-badge on" data-cat="" onclick="setLearnFilter(\'\')"><span class="learn-cat-dot" style="background:var(--text3)"></span>全部 '+skills.length+'</span>';
       catHtml += Object.keys(cats).sort(function(a,b){ return cats[b].usage-cats[a].usage; }).map(function(c){
         var pct = totalUsage ? Math.round(cats[c].usage/totalUsage*100) : 0;
-        return '<span class="learn-cat-badge" data-cat="'+esc(c)+'" onclick="setLearnFilter(\''+esc(c).replace(/'/g,"\\'")+'\')"><span class="learn-cat-dot" style="background:'+_learnColor(c)+'"></span>'+esc(LEARN_CAT_LABELS[c]||c)+' '+cats[c].count+' / '+pct+'%</span>';
+        return '<span class="learn-cat-badge" data-cat="'+esc(c)+'" onclick="setLearnFilter(\''+esc(jsq(c))+'\')"><span class="learn-cat-dot" style="background:'+_learnColor(c)+'"></span>'+esc(LEARN_CAT_LABELS[c]||c)+' '+cats[c].count+' / '+pct+'%</span>';
       }).join('');
       statsEl.innerHTML = '<div class="learn-summary"><strong>'+skills.length+'</strong> 技能 · <strong>'+relations.length+'</strong> 关系 · <strong>'+totalUsage+'</strong> 次使用</div><div class="learn-cats">'+catHtml+'</div>';
     }
@@ -14667,7 +14805,7 @@ function checkAppUpdate(evt){
   apiGet('/api/app/update/check').then(function(data){
     if(!data || data.error){ var b=document.getElementById('appUpdateBtn'); if(b) b.style.display='none'; toast(data&&data.error?'检查失败：'+data.error:'检查应用更新失败'); return; }
     // 缓存更新信息供「完整安装」按钮使用（是否有 fpk 安装包/发布页链接）
-    window.__appUpdateInfo={ latest:data.latest||'', html_url:data.html_url||'', download_url:data.download_url||'' };
+    window.__appUpdateInfo={ latest:data.latest||'', html_url:data.html_url||'', download_url:data.download_url||'', webdav:!!data.webdav_configured };
     var lat=document.getElementById('appLatest');
     if(data.rateLimited){
       // PAT 未配置或 GitHub 限流：显示提示，隐藏更新按钮
@@ -14681,9 +14819,9 @@ function checkAppUpdate(evt){
         lat.textContent='v'+data.latest;
         var btn3=document.getElementById('appUpdateBtn'); if(btn3) btn3.style.display='inline-flex';
         var abG=document.getElementById('appAutoBtnGh'); if(abG) abG.style.display='inline-flex';
-        var abW=document.getElementById('appAutoBtnWd'); if(abW) abW.style.display='inline-flex';
+        var abW=document.getElementById('appAutoBtnWd'); if(abW) abW.style.display=(data.webdav_configured?'inline-flex':'none');   // v1.0.1.2：未配置 HERMES_WD_BASE 不显示 WebDAV 通道（默认站点不可用）
         loadChangelog();  // 检测到新版 → 显示「本次更新说明」（当前版本之后的变更）
-        toast('发现新版本：v'+data.latest+'，可选「GitHub Release 更新」或「WebDAV 更新」');
+        toast('发现新版本：v'+data.latest+'，点击「一键更新」自动下载安装（无需手动安装）');
       } else {
         lat.textContent='已是最新';
         var cw=document.getElementById('changelogWrap'); if(cw) cw.style.display='none';
@@ -14700,8 +14838,8 @@ function autoAppUpdate(source){
   var src = (source==='github'||source==='webdav') ? source : 'auto';
   var srcLabel = (src==='github') ? 'GitHub Release' : (src==='webdav') ? 'WebDAV' : '自动';
   var btnId = (src==='github') ? 'appAutoBtnGh' : (src==='webdav') ? 'appAutoBtnWd' : 'appAutoBtn';
-  if(src!=='webdav' && !info.download_url){ toast('未获取到安装包直链，请先点击「检查更新」或改用「下载安装包」'); return; }
-  if(!confirm('将自动下载 v'+(info.latest||'')+'（' + srcLabel + ' 通道）并调用 appcenter-cli 安装升级（约 1-3 分钟，期间应用会重启）。继续？')) return;
+  if(src!=='webdav' && !info.download_url){ toast('未获取到安装包直链，请先点击「检查更新」'); return; }
+  if(!confirm('将自动下载 v'+(info.latest||'')+'（' + srcLabel + ' 通道）并安装升级（约 1-3 分钟，期间应用会自动重启，无需手动安装）。继续？')) return;
   var ab=document.getElementById(btnId); if(ab){ ab.disabled=true; ab.textContent='下载中…'; }
   toast('开始自动更新（' + srcLabel + '）：下载安装包中…');
   var payload = { version: info.latest, source: src };
@@ -14715,11 +14853,11 @@ function autoAppUpdate(source){
         setTimeout(function(){ location.reload(); }, 6000);
       } else {
         toast('自动更新失败：'+(j.error||'未知'),'error');
-        if(ab){ ab.disabled=false; ab.textContent=(src==='github')?'⬇ GitHub Release 更新':(src==='webdav')?'⚡ WebDAV 更新':'⚡ 自动更新'; }
-        toast('可改用「下载安装包」手动安装');
+        if(ab){ ab.disabled=false; ab.textContent=(src==='github')?'⬇ 一键更新（自动下载安装）':(src==='webdav')?'⚡ WebDAV 更新':'⚡ 自动更新'; }
+        toast('可改用「下载安装包 (.fpk)（手动）」');
       }
     })
-    .catch(function(){ toast('自动更新请求失败（网络错误）','error'); if(ab){ ab.disabled=false; ab.textContent=(src==='github')?'⬇ GitHub Release 更新':(src==='webdav')?'⚡ WebDAV 更新':'⚡ 自动更新'; } });
+    .catch(function(){ toast('自动更新请求失败（网络错误）','error'); if(ab){ ab.disabled=false; ab.textContent=(src==='github')?'⬇ 一键更新（自动下载安装）':(src==='webdav')?'⚡ WebDAV 更新':'⚡ 自动更新'; } });
 }
 function confirmAppUpdate(){
   // 完整安装：直接打开 GitHub 上最新 .fpk 安装包的下载地址（仓库公开，浏览器可直链下载），
@@ -14859,8 +14997,8 @@ document.addEventListener('DOMContentLoaded', function(){
       }
       // 必须在配置（含 agents 分组与 session→分组映射）恢复之后再加载会话并渲染侧栏，
       // 否则 loadSessions 的 renderRail 会先用空映射把所有会话归入「默认主力助手」分组
-      loadSessions();
-    }).catch(function(){ loadSessions(); });
+      loadSessions(true);
+    }).catch(function(){ loadSessions(true); });
     renderOverview();
     tickStatus();
     setInterval(tickStatus, 3000);   // 轻量周期轮询：状态变化（重启/启动/停止后）自动反映，无需阻塞等待

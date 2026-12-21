@@ -2,7 +2,7 @@
 import { spawn, spawnSync, execSync, execFile } from "child_process";
 import { createRequire } from "module";
 import { Readable } from "stream";
-import { writeFileSync, readFileSync, unlinkSync, existsSync, mkdirSync, statSync, symlinkSync, watch, chmodSync, chownSync, readdirSync, createReadStream, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync } from "fs";
+import { writeFileSync, readFileSync, unlinkSync, existsSync, mkdirSync, statSync, symlinkSync, watch, chmodSync, chownSync, readdirSync, createReadStream, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, renameSync, realpathSync } from "fs";
 import { randomBytes } from "crypto";
 import { networkInterfaces } from "os";
 import { resolve as resolvePath, dirname, join } from "path";
@@ -1019,6 +1019,29 @@ function checkToken(req) {
   return h === MONITOR_TOKEN;
 }
 
+// ── v1.0.1.2：custom routes 鉴权闸门（修正版）─────────────────────────────────
+// 按路径前缀精确匹配 custom route 命名空间，不再拦截全部 POST/PUT/DELETE——
+// 初版闸门在路由分发前拦截所有写方法，会误伤 handleFetch 的免 token 路由
+// （POST /api/sessions、/api/chat/* 等），而群聊房间/工作流/配置同步的服务端
+// 内部调用正是裸调这些路由，导致 401。
+// 另：部分 GET 有副作用（扫码配对会 spawn 子进程）或为服务端任意 URL 代理（SSRF），一并纳入。
+const CUSTOM_ROUTE_WRITE_PREFIXES = [
+  "/api/extensions/", "/api/channels/", "/api/app/", "/api/rooms", "/api/eval/",
+  "/api/flows", "/api/memory/daily", "/api/memory/curator", "/api/memory/distill",
+  "/api/kb/import-memory", "/api/guardrails", "/api/connectors/test", "/api/config/sync",
+];
+const CUSTOM_ROUTE_SIDE_EFFECT_GETS = [
+  "/api/channels/weixin/qr", "/api/channels/telegram/qr", "/api/channels/whatsapp/qr",
+  "/api/extensions/skills/remote",
+];
+function customRouteNeedsToken(method, path) {
+  if (CUSTOM_ROUTE_SIDE_EFFECT_GETS.includes(path)) return true;
+  if (method !== "POST" && method !== "PUT" && method !== "DELETE") return false;
+  return CUSTOM_ROUTE_WRITE_PREFIXES.some((p) => path === p || path.startsWith(p));
+}
+// v1.0.1.2：自动更新并发锁（模块级——handleFetch 每请求执行，锁必须跨请求存活）
+let _autoUpdateRunning = false;
+
 
 const HERMES_TOKEN_MIRROR = `${DATA_DIR}/.monitor_token`;
 function syncTokenToHermesHome() {
@@ -1106,8 +1129,11 @@ function readJSON(path) {
   return JSON.parse(readFileSync(path, "utf-8"));
 }
 function writeJSON(path, data, pretty) {
-  writeFileSync(path, pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data));
-  try { chmodSync(path, 0o600); } catch {}
+  // v1.0.1.2 原子写：先写 .tmp 再 rename，避免任何并发/外部读取者看到半截 JSON
+  const tmp = path + ".tmp";
+  writeFileSync(tmp, pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data));
+  try { chmodSync(tmp, 0o600); } catch {}
+  renameSync(tmp, path);
 }
 
 // ── active_provider 同步：优先读 config.yaml（稳定 provider id），兜底 chat/config.json ──
@@ -1573,7 +1599,14 @@ function _buildSessionMetaMap() {
         if (s && s.group) return; // v0.21.103: 群聊/工作流内部会话不进入主对话列表
         const meta = _sessionMetaFromData(s);
         if (meta.id) map.set(meta.id, meta);
-      } catch { /* 忽略损坏/不可读文件 */ }
+      } catch {
+        // v1.0.1.2：解析失败（文件被外部半写/损坏）时保留旧缓存条目而不是丢弃——
+        // 丢弃会让该会话从 /api/sessions 瞬时消失，前端 loadSessions 兜底逻辑随即
+        // 把 currentSession 切走（用户反馈的「当前会话被后台会话抢占切换」诱因之一）
+        const id = f.replace(/\.json$/, "");
+        const prev = _sessionMetaCache ? _sessionMetaCache.map.get(id) : null;
+        if (prev) map.set(id, prev);
+      }
     });
   } catch { /* 目录不可读时返回空 */ }
   return map;
@@ -1593,7 +1626,13 @@ function getSession(id) {
 function saveSession(s) {
   s.updated_at = Date.now();
   writeJSON(sessionFile(s.id), s);
-  if (_sessionMetaCache) _sessionMetaCache.map.set(s.id, _sessionMetaFromData(s));
+  // v1.0.1.2：带 group 标记的内部会话（群聊房间成员等）不进主列表缓存。
+  // 此前无条件 map.set：room 会话经 /api/chat/stream 落盘后会在 TTL 重建前闪现到
+  // 主会话列表，5s 重建（磁盘全量重读时过滤 group）后又消失，造成列表抖动。
+  if (_sessionMetaCache) {
+    if (s && s.group) _sessionMetaCache.map.delete(s.id);
+    else _sessionMetaCache.map.set(s.id, _sessionMetaFromData(s));
+  }
   try { _sessionSigCache.set(s.id, computeSessionSig(s)); } catch {}
 }
 function deleteSession(id) {
@@ -4544,7 +4583,8 @@ async function handleFetch(req) {
   });
 
   // 需要令牌的变更操作（仅写操作，GET 不需要 token）
-  const writePaths = ["/api/start", "/api/stop", "/api/restart", "/api/dashboard/start", "/api/dashboard/stop", "/api/config", "/api/config/test", "/api/hermes/update", "/api/logs/clear", "/api/tunnel/start", "/api/tunnel/stop", "/api/voice/config", "/api/kb/write", "/api/kb/new", "/api/kb/settle", "/api/memory/append"];
+  const writePaths = ["/api/start", "/api/stop", "/api/restart", "/api/dashboard/start", "/api/dashboard/stop", "/api/config", "/api/config/test", "/api/hermes/update", "/api/logs/clear", "/api/tunnel/start", "/api/tunnel/stop", "/api/voice/config", "/api/kb/write", "/api/kb/new", "/api/kb/settle", "/api/memory/append",
+    "/api/files/write", "/api/files/mkdir", "/api/files"];   // v1.0.1.2：文件写/建目录/删除必须带 token（/api/files 的 GET 列表不受影响，仅 DELETE 命中）
   const isWrite = ["POST", "PUT", "DELETE"].includes(req.method);
   const pathIsWrite = writePaths.includes(path) || /^\/api\/channels\/[^/]+\/toggle$/.test(path) || /^\/api\/experts\/[a-zA-Z0-9_-]+$/.test(path);
   if (isWrite && pathIsWrite && !checkToken(req)) {
@@ -4874,14 +4914,23 @@ async function handleFetch(req) {
     return { data: published[0], status: r.status };
   }
 
-  // POST /api/app/auto-update → 自动更新：下载最新 FPK 并用 appcenter-cli 直接安装升级
+  // POST /api/app/auto-update → 自动更新：下载最新 FPK 并解包覆盖安装（v1.0.1.2 已鉴权：/api/app/ 前缀闸门）
   if (path === "/api/app/auto-update" && req.method === "POST") {
     try {
+      if (_autoUpdateRunning) return new Response(JSON.stringify({ ok: false, error: "已有更新正在进行中" }), { status: 409, headers: jsonHeaders() });
+      _autoUpdateRunning = true;
       const body = await req.json().catch(() => ({}));
-      // source 通道选择：auto（多源依次尝试，默认）/ github（仅 GitHub：加速镜像+直连）/ webdav（仅 WebDAV 内部通道）
+      // source 通道选择：auto（默认，GitHub 镜像+直连）/ github（仅 GitHub）/ webdav（仅 WebDAV 内部通道）
       const source = String(body.source || "auto").trim().toLowerCase();
       let url = String(body.url || "").trim();
       let version = String(body.version || "");
+      // v1.0.1.2 安全加固：客户端传入的 url 必须是本仓库 GitHub Release 资产（防把更新当成任意 URL 下载器）；
+      // version 拼入 shell/SQL 前先做白名单消毒（防注入）
+      if (url && !new RegExp(`^https://(github\.com/${GITHUB_REPO}/releases/download/|objects\.githubusercontent\.com/|release-assets\.githubusercontent\.com/|api\.github\.com/repos/${GITHUB_REPO}/)`).test(url)) {
+        return new Response(JSON.stringify({ ok: false, error: "非法下载地址：仅允许本仓库 GitHub Release 资产" }), { status: 400, headers: jsonHeaders() });
+      }
+      version = String(version || "").replace(/^fnos-hermes-agent_v|^v/, "");
+      if (version && !/^[A-Za-z0-9._-]+$/.test(version)) version = "";
       if (!url && source !== "webdav") {
         // webdav 通道不需要 url（直接从 WebDAV 取包），且不应查 GitHub 覆盖 version
         const pat = getGitHubPAT();
@@ -4895,89 +4944,62 @@ async function handleFetch(req) {
       }
       if (!url && source !== "webdav") return new Response(JSON.stringify({ ok: false, error: "未找到安装包下载地址（GitHub 可能限流，请稍后或改用网页下载）" }), { headers: jsonHeaders() });
       log(`[app-update] 开始自动更新 ${version || ""}（通道=${source}）：${url || "WebDAV"}`);
-      // 下载源：优先 alist 分享直链（用户飞牛 5667/p/<分享码>/<文件>，公众下载通道免认证、国内快）
-      // —— WebDAV（5244）仅为发布推送通道，不用于公众下载
-      const _shareBase = (process.env.HERMES_SHARE_BASE || "https://nas.aio.run:5667").replace(/\/+$/, "");
-      const _shareCode = process.env.HERMES_SHARE_CODE || "82005ffed8df428bb3";
-      const _verTag = String(version || "").replace(/^fnos-hermes-agent_v|^v/, "");
-      const _shareFile = _verTag ? `fnos-hermes-agent_v${_verTag}.fpk` : "";
-      let dl = null;
+      // ── v1.0.1.2：下载通道重构——统一以 GitHub Release 为准（HanYunChenLuo/fnos-hermes-agent）。
+      // 旧版 auto 通道默认优先走个人 NAS 中继（OpenList / alist 分享直链，硬编码私有地址与
+      // 分享码），私有基础设施不能作为公共分发通道，已移除；webdav 保留为显式 opt-in
+      // （地址/路径从 data/.env 读取：HERMES_WD_BASE / HERMES_WD_PATH，用户自配）。
+      const _okFpk = (b) => b && b.length > 1 && b[0] === 0x1f && b[1] === 0x8b;
       let buf = null;
-      if (_shareFile) {
-        // ① WebDAV（用户内部更新通道，凭证从 data/.env 读取，不硬编码）
-        const _envCfg = (() => { try { const t = readFileSync(`${DATA_DIR}/.env`, "utf8"); const g = k => { const m = t.match(new RegExp("^" + k + "\\s*=\\s*(.+)$", "m")); return m ? m[1].trim() : ""; }; return { u: g("HERMES_WD_USER"), p: g("HERMES_WD_PASS"), b: g("HERMES_WD_BASE") }; } catch { return { u: "", p: "", b: "" }; } })();
+      if (source === "webdav") {
+        const _envCfg = (() => { try { const t = readFileSync(`${DATA_DIR}/.env`, "utf8"); const g = k => { const m = t.match(new RegExp("^" + k + "\\s*=\\s*(.+)$", "m")); return m ? m[1].trim() : ""; }; return { b: g("HERMES_WD_BASE"), path: g("HERMES_WD_PATH") }; } catch { return { b: "", path: "" }; } })();
         const _wdBase = (_envCfg.b || "https://fnos.aio.run").replace(/\/+$/, "");
-        const _wdPath = (_envCfg.p2 || "Fnosapp").replace(/^\/+|\/+$/g, "");
-        if (source !== "github") {
+        const _wdPath = (_envCfg.path || "Fnosapp").replace(/^\/+|\/+$/g, "");
+        const _verTag = String(version || "").replace(/^fnos-hermes-agent_v|^v/, "");
+        const _shareFile = _verTag ? `fnos-hermes-agent_v${_verTag}.fpk` : "";
+        if (_shareFile) {
           try {
-            // 匿名调用 OpenList API 获取 raw_url（无需认证，公众下载通道）
-            const apiUrl = `${_wdBase}/api/fs/get`;
-            log(`[app-update] 尝试从 OpenList 获取下载直链: ${apiUrl}`);
-            const apiRes = await fetch(apiUrl, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
+            log(`[app-update] WebDAV 通道：从 OpenList 获取下载直链`);
+            const apiRes = await fetch(`${_wdBase}/api/fs/get`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ path: `/${_wdPath}/${_shareFile}`, password: "" }),
               signal: AbortSignal.timeout(15000),
             });
             if (apiRes.ok) {
-              const apiJson = await apiRes.json();
-              const rawUrl = apiJson?.data?.raw_url;
+              const rawUrl = (await apiRes.json())?.data?.raw_url;
               if (rawUrl) {
-                log(`[app-update] 获取到直链，开始下载`);
-                dl = await fetch(rawUrl, { signal: AbortSignal.timeout(120000) });
+                const dl = await fetch(rawUrl, { signal: AbortSignal.timeout(120000) });
                 if (dl.ok) {
-                  const _b0 = Buffer.from(await dl.arrayBuffer());
-                  if (_b0.length > 0 && (_b0[0] === 0x1f && _b0[1] === 0x8b)) { buf = _b0; log(`[app-update] OpenList 下载成功 ${(buf.length/1048576).toFixed(1)}MB`); }
-                  else { log(`[app-update] OpenList 内容非 FPK，切换下一源`); dl = null; }
-                } else { log(`[app-update] OpenList 直链下载失败 HTTP ${dl.status}，切换下一源`); dl = null; }
-              } else { log(`[app-update] OpenList 未返回 raw_url，切换下一源`); dl = null; }
-            } else { log(`[app-update] OpenList API 失败 HTTP ${apiRes.status}，切换下一源`); dl = null; }
-          } catch (e) { log(`[app-update] OpenList 下载异常: ${e.message}`); dl = null; }
+                  const b0 = Buffer.from(await dl.arrayBuffer());
+                  if (_okFpk(b0)) { buf = b0; log(`[app-update] WebDAV 下载成功 ${(buf.length/1048576).toFixed(1)}MB`); }
+                } else log(`[app-update] WebDAV 直链下载失败 HTTP ${dl.status}`);
+              } else log(`[app-update] OpenList 未返回 raw_url`);
+            } else log(`[app-update] OpenList API 失败 HTTP ${apiRes.status}`);
+          } catch (e) { log(`[app-update] WebDAV 下载异常: ${e.message}`); }
         }
-        // ② alist 分享直链（公众通道，免认证）——仅 auto 通道使用
-        if (source === "auto" && !dl && !buf) {
-          try {
-            const shareUrl = `${_shareBase}/p/${_shareCode}/${_shareFile}`;
-            log(`[app-update] 尝试从 alist 分享直链下载: ${shareUrl}`);
-            dl = await fetch(shareUrl, { signal: AbortSignal.timeout(60000) });
-            if (dl.ok) {
-              const _b1 = Buffer.from(await dl.arrayBuffer());
-              if (_b1.length > 0 && (_b1[0] === 0x1f && _b1[1] === 0x8b)) { buf = _b1; log(`[app-update] 分享直链下载成功 ${(buf.length/1048576).toFixed(1)}MB`); }
-              else { log(`[app-update] 分享直链内容非 FPK（可能是预览页），切换下一源`); dl = null; }
-            } else { log(`[app-update] 分享直链下载失败 HTTP ${dl.status}`); dl = null; }
-          } catch (e) { log(`[app-update] 分享直链下载异常: ${e.message}`); dl = null; }
-        }
-        // ③ GitHub 加速镜像（大陆中继）——auto / github 通道使用
-        if ((source === "auto" || source === "github") && !dl && !buf) {
-          try {
-            const _ghp = (process.env.HERMES_GHPROXY || "https://ghproxy.net/").replace(/\/+$/, "");
-            log(`[app-update] 尝试 GitHub 加速镜像下载`);
-            dl = await fetch(`${_ghp}/${url.replace(/^https?:\/\//, "")}`, { signal: AbortSignal.timeout(30000) });
-            if (dl.ok) {
-              const _b2 = Buffer.from(await dl.arrayBuffer());
-              if (_b2.length > 0 && (_b2[0] === 0x1f && _b2[1] === 0x8b)) { buf = _b2; log(`[app-update] 加速镜像下载成功 ${(buf.length/1048576).toFixed(1)}MB`); }
-              else { log(`[app-update] 加速镜像内容非 FPK，切换 GitHub 直连`); dl = null; }
-            } else { log(`[app-update] 加速镜像下载失败 HTTP ${dl.status}`); dl = null; }
-          } catch (e) { log(`[app-update] 加速镜像下载异常: ${e.message}`); dl = null; }
+        if (!buf) throw new Error("WebDAV 通道下载失败：未获取到安装包（请确认已配置 HERMES_WD_BASE/HERMES_WD_PATH 且已发布该版本，或改用 GitHub 通道）");
+      } else if (url) {
+        // GitHub 通道（默认）：① 加速镜像（大陆中继，可用 HERMES_GHPROXY 覆盖）→ ② GitHub 直连
+        const _ghp = (process.env.HERMES_GHPROXY || "https://ghproxy.net/").replace(/\/+$/, "");
+        try {
+          log(`[app-update] 尝试 GitHub 加速镜像下载`);
+          const dl = await fetch(`${_ghp}/${url.replace(/^https?:\/\//, "")}`, { signal: AbortSignal.timeout(30000) });
+          if (dl.ok) {
+            const b1 = Buffer.from(await dl.arrayBuffer());
+            if (_okFpk(b1)) { buf = b1; log(`[app-update] 加速镜像下载成功 ${(buf.length/1048576).toFixed(1)}MB`); }
+            else log(`[app-update] 加速镜像内容非 FPK，切换 GitHub 直连`);
+          } else log(`[app-update] 加速镜像下载失败 HTTP ${dl.status}，切换 GitHub 直连`);
+        } catch (e) { log(`[app-update] 加速镜像下载异常: ${e.message}，切换 GitHub 直连`); }
+        if (!buf) {
+          const dl = await fetch(url, { signal: AbortSignal.timeout(600000) });
+          if (dl.ok) {
+            const b2 = Buffer.from(await dl.arrayBuffer());
+            if (_okFpk(b2)) { buf = b2; log(`[app-update] GitHub 直连下载成功 ${(buf.length/1048576).toFixed(1)}MB`); }
+            else throw new Error("GitHub 下载内容不是有效的 FPK 包（gzip）");
+          } else throw new Error(`GitHub 下载失败: HTTP ${dl.status}`);
         }
       }
-      // ④ GitHub 直连（兜底）——auto / github 通道使用；webdav 通道不降级
-      if (source !== "webdav" && !dl && !buf) {
-        dl = await fetch(url, { signal: AbortSignal.timeout(600000) });
-        if (dl.ok) {
-          const _b3 = Buffer.from(await dl.arrayBuffer());
-          if (_b3.length > 0 && (_b3[0] === 0x1f && _b3[1] === 0x8b)) { buf = _b3; log(`[app-update] GitHub 下载成功 ${(buf.length/1048576).toFixed(1)}MB`); }
-          else throw new Error("GitHub 下载内容不是有效的 FPK 包（gzip）");
-        } else throw new Error(`GitHub 下载失败: HTTP ${dl.status}`);
-      }
-      // 下载后校验 gzip 头：分享服务对完整请求可能返回 HTML 预览页（HTTP 200 但非文件），
-      // 非 gzip 时自动切换到 GitHub 兜底下载
-      if (!buf) {
-        if (source === "webdav") throw new Error("WebDAV 通道下载失败：未获取到安装包（请确认 WebDAV 凭证已配置且已发布该版本，或改用 GitHub Release 通道）");
-        if (source === "github") throw new Error("GitHub 通道下载失败：请检查网络/代理后重试，或改用 WebDAV 通道");
-        throw new Error("安装包为空");
-      }
-      const fpkPath = `/tmp/hermes-agent-update.fpk`;
+      if (!buf) throw new Error("未获取到安装包（GitHub Release 中未找到 .fpk 资产）");
+      const fpkPath = `/tmp/hermes-agent-update-${Date.now()}-${process.pid}.fpk`;   // 唯一临时路径：并发请求互不覆盖
       writeFileSync(fpkPath, buf);
       log(`[app-update] FPK 已下载: ${(buf.length / 1048576).toFixed(1)}MB → ${fpkPath}`);
       // 校验：确认是合法 fpk（gzip tar 头）
@@ -4996,12 +5018,21 @@ async function handleFetch(req) {
         execSync(`rm -rf ${stage} && mkdir -p ${stage} && tar xzf ${fpkPath} -C ${stage}`, { timeout: 120000, encoding: "utf8" });
         execSync(`cd ${stage} && tar xzf app.tgz`, { timeout: 600000, encoding: "utf8" });
         // 覆盖应用目录（bin/server/ui/hermes-src/package.json 等；config 为 fnOS 只读模板不覆盖）
-        execSync(`cp -rf ${stage}/bin ${stage}/server ${stage}/ui ${stage}/hermes-src ${stage}/package.json ${APP_DIR}/ 2>/dev/null; true`, { timeout: 600000, encoding: "utf8" });
+        execSync(`cp -rf ${stage}/bin ${stage}/server ${stage}/ui ${stage}/hermes-src ${stage}/package.json ${APP_DIR}/ 2>/dev/null; cp -f ${stage}/UPDATE-LOG.md ${APP_DIR}/UPDATE-LOG.md 2>/dev/null; true`, { timeout: 600000, encoding: "utf8" });   // v1.0.1.2：同步更新说明（/api/app/changelog 读取）
         // 更新 fnOS 应用壳 manifest（sudo cp 免密白名单已配置）
         try { execSync(`sudo -n cp ${stage}/manifest /var/apps/hermes-agent/manifest && sudo -n chown root:root /var/apps/hermes-agent/manifest 2>/dev/null; true`, { timeout: 15000 }); } catch {}
         execSync(`rm -rf ${stage}`, { timeout: 30000 });
       } catch (e) {
         try { execSync(`rm -rf ${stage}`, { timeout: 30000 }); } catch {}
+        // v1.0.1.2：服务已被停止，解包失败必须拉回，否则应用停留在停止态
+        try {
+          const _sm2 = `${VAR_DIR}/start-monitor.sh`;
+          const _rs2 = existsSync(_sm2)
+            ? `sleep 2; ${_sm2}`
+            : `sleep 2; env TRIM_APPDEST=${APP_DIR} TRIM_PKGHOME=${DATA_DIR.replace(/\/data$/, "")} TRIM_PKGVAR=${VAR_DIR} bash /var/apps/hermes-agent/cmd/main start`;
+          spawn("/bin/sh", ["-c", _rs2], { detached: true, stdio: "ignore" }).unref();
+          log(`[app-update] 解包失败，已安排服务回拉: ${e.message}`);
+        } catch {}
         throw new Error("解包覆盖失败: " + e.message);
       }
       // 清除版本缓存：确保 UI 显示新版本（VERSION_OVERRIDE_FILE 残留会导致显示旧版本）
@@ -5056,6 +5087,8 @@ async function handleFetch(req) {
     } catch (e) {
       log(`[app-update] 自动更新失败: ${e.message}`);
       return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: jsonHeaders() });
+    } finally {
+      _autoUpdateRunning = false;
     }
   }
 
@@ -5114,6 +5147,8 @@ async function handleFetch(req) {
         if (asset && asset.browser_download_url) download_url = asset.browser_download_url;
       }
 
+      let webdavConfigured = false;
+      try { webdavConfigured = !!/HERMES_WD_BASE\s*=\s*\S/m.test(readFileSync(`${DATA_DIR}/.env`, "utf8")); } catch {}
       return new Response(JSON.stringify({
         current,
         latest,
@@ -5123,6 +5158,7 @@ async function handleFetch(req) {
         published_at: data.published_at || "",
         body: data.body || "",
         repo: GITHUB_REPO,
+        webdav_configured: webdavConfigured,   // v1.0.1.2：UI 据此决定是否显示 WebDAV 通道按钮
         // 热更新信息：检查 release assets 中是否有 hot-patch.json
         hot_patch_available: Array.isArray(data.assets) && data.assets.some(a => (a.name || "") === "hot-patch.json"),
       }), { headers: jsonHeaders() });
@@ -8523,13 +8559,42 @@ async function handleFetch(req) {
 
   // ─── 文件管理 API（工作区文件浏览/读写/创建/删除）───
   const WORKSPACE_ROOT = DATA_DIR; // 默认工作区根目录
+  // v1.0.1.2 安全加固：文件 API 路径约束。相对路径锚定 WORKSPACE_ROOT；绝对路径经
+  // resolvePath 折叠 .. 后必须仍落在 WORKSPACE_ROOT 内。此前 read/write/delete 接受
+  // 任意绝对路径——经 fnOS 反代/Cloudflare 隧道暴露后等于任意文件读（含 .env 中的
+  // API Key）、任意路径写、任意递归删除。
+  const _confineFilePath = (p, opts) => {
+    try {
+      const rel = String(p || "").trim();
+      // v1.0.1.2：空路径 = 工作区根目录（文件管理器首屏 _fmCwd 为空，初版约束误拒）
+      const abs0 = !rel ? resolvePath(WORKSPACE_ROOT)
+        : rel.startsWith("/") ? resolvePath(rel) : resolvePath(WORKSPACE_ROOT, rel);
+      // 允许的根：工作区 + 知识库 vault（OBSIDIAN_VAULT_PATH 可配置在 DATA_DIR 外，kbDeleteNote 走通用文件 API）
+      const roots = [resolvePath(WORKSPACE_ROOT)];
+      try { const _kbr = _kbRoot(); if (_kbr) roots.push(resolvePath(_kbr)); } catch {}
+      // realpath 解析符号链接：字符串前缀检查防不住「DATA_DIR 内符号链接指向外部」的逃逸
+      let abs;
+      try { abs = realpathSync(abs0); } catch { abs = abs0; }
+      const hit = roots.find((r) => {
+        let rr; try { rr = realpathSync(r); } catch { rr = r; }
+        return abs === rr || abs.startsWith(rr + "/");
+      });
+      if (!hit) return null;
+      // 破坏性操作（删除）不允许以根目录本身为目标——否则一次请求可递归清空整个数据目录
+      if (opts && opts.noRoot) {
+        const atRoot = roots.some((r) => { let rr; try { rr = realpathSync(r); } catch { rr = r; } return abs === rr; });
+        if (atRoot) return null;
+      }
+      return abs;
+    } catch { return null; }
+  };
 
-  // GET /api/files?path=xxx → 列出目录内容
+  // GET /api/files?path=xxx → 列出目录内容（v1.0.1.2：路径约束到工作区）
   if (path === "/api/files" && req.method === "GET") {
     try {
       const reqPath = url.searchParams.get("path") || "";
-      const dirPath = reqPath.startsWith("/") ? reqPath : `${WORKSPACE_ROOT}/${reqPath}`;
-      if (!existsSync(dirPath)) return new Response(JSON.stringify({ ok: false, error: "目录不存在", items: [] }), { headers: jsonHeaders() });
+      const dirPath = _confineFilePath(reqPath);
+      if (!dirPath || !existsSync(dirPath)) return new Response(JSON.stringify({ ok: false, error: "目录不存在或不在工作区范围内", items: [] }), { headers: jsonHeaders() });
       const entries = readdirSync(dirPath, { withFileTypes: true });
       const items = entries.filter(e => !e.name.startsWith(".")).map(e => {
         const fullPath = `${dirPath}/${e.name}`;
@@ -8543,11 +8608,12 @@ async function handleFetch(req) {
     }
   }
 
-  // GET /api/files/read?path=xxx → 读取文件内容
+  // GET /api/files/read?path=xxx → 读取文件内容（v1.0.1.2：需 token + 路径约束，防 .env 等敏感文件被免鉴权读取）
   if (path === "/api/files/read" && req.method === "GET") {
     try {
-      const filePath = url.searchParams.get("path") || "";
-      if (!filePath || !existsSync(filePath)) return new Response(JSON.stringify({ ok: false, error: "文件不存在" }), { headers: jsonHeaders() });
+      if (!checkToken(req)) return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), { status: 401, headers: jsonHeaders() });
+      const filePath = _confineFilePath(url.searchParams.get("path") || "");
+      if (!filePath || !existsSync(filePath)) return new Response(JSON.stringify({ ok: false, error: "文件不存在或不在工作区范围内" }), { headers: jsonHeaders() });
       const st = statSync(filePath);
       if (st.size > 512 * 1024) return new Response(JSON.stringify({ ok: false, error: "文件过大（>512KB）" }), { headers: jsonHeaders() });
       const content = readFileSync(filePath, "utf8");
@@ -8557,26 +8623,29 @@ async function handleFetch(req) {
     }
   }
 
-  // POST /api/files/write → 写入文件 { path, content }
+  // POST /api/files/write → 写入文件 { path, content }（v1.0.1.2：token（writePaths）+ 路径约束）
   if (path === "/api/files/write" && req.method === "POST") {
     try {
       const body = await req.json().catch(() => ({}));
       if (!body.path) return new Response(JSON.stringify({ ok: false, error: "缺少 path" }), { headers: jsonHeaders() });
-      const dir = body.path.substring(0, body.path.lastIndexOf("/"));
+      const absPath = _confineFilePath(body.path);
+      if (!absPath) return new Response(JSON.stringify({ ok: false, error: "路径不在工作区范围内" }), { headers: jsonHeaders() });
+      const dir = absPath.substring(0, absPath.lastIndexOf("/"));
       if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
-      writeFileSync(body.path, body.content || "", { mode: 0o644 });
+      writeFileSync(absPath, body.content || "", { mode: 0o644 });
       return new Response(JSON.stringify({ ok: true }), { headers: jsonHeaders() });
     } catch (e) {
       return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: jsonHeaders() });
     }
   }
 
-  // POST /api/files/mkdir → 创建目录 { path }
+  // POST /api/files/mkdir → 创建目录 { path }（v1.0.1.2：token（writePaths）+ 路径约束）
   if (path === "/api/files/mkdir" && req.method === "POST") {
     try {
       const body = await req.json().catch(() => ({}));
       if (!body.path) return new Response(JSON.stringify({ ok: false, error: "缺少 path" }), { headers: jsonHeaders() });
-      const dirPath = String(body.path).startsWith("/") ? body.path : `${WORKSPACE_ROOT}/${body.path}`;
+      const dirPath = _confineFilePath(body.path);
+      if (!dirPath) return new Response(JSON.stringify({ ok: false, error: "路径不在工作区范围内" }), { headers: jsonHeaders() });
       mkdirSync(dirPath, { recursive: true });
       return new Response(JSON.stringify({ ok: true, path: dirPath }), { headers: jsonHeaders() });
     } catch (e) {
@@ -8584,11 +8653,11 @@ async function handleFetch(req) {
     }
   }
 
-  // DELETE /api/files?path=xxx → 删除文件/目录
+  // DELETE /api/files?path=xxx → 删除文件/目录（v1.0.1.2：token（writePaths）+ 路径约束）
   if (path === "/api/files" && req.method === "DELETE") {
     try {
-      const filePath = url.searchParams.get("path") || "";
-      if (!filePath || !existsSync(filePath)) return new Response(JSON.stringify({ ok: false, error: "不存在" }), { headers: jsonHeaders() });
+      const filePath = _confineFilePath(url.searchParams.get("path") || "", { noRoot: true });   // noRoot：禁止对根目录递归删除
+      if (!filePath || !existsSync(filePath)) return new Response(JSON.stringify({ ok: false, error: "不存在或不在工作区范围内（根目录不可删除）" }), { headers: jsonHeaders() });
       rmSync(filePath, { recursive: true, force: true });
       return new Response(JSON.stringify({ ok: true }), { headers: jsonHeaders() });
     } catch (e) {
@@ -10879,7 +10948,17 @@ function startServer() {
   server = http.createServer(async (req, res) => {
     try {
       const request = await toWebRequest(req);
-      const customResponse = await handleCustomRoute(request);
+      // v1.0.1.2：custom routes 鉴权闸门（按命名空间前缀精确匹配，见 customRouteNeedsToken）。
+      // EventSource 的 GET（/api/rooms/:id/events 等）与 handleFetch 的免 token 路由不受影响。
+      const _crPath = new URL(request.url).pathname.replace(/^\/app\/[^/]+/, "") || "/";
+      let customResponse;
+      if (customRouteNeedsToken(request.method, _crPath) && !checkToken(request)) {
+        customResponse = new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      } else {
+        customResponse = await handleCustomRoute(request);
+      }
       if (customResponse instanceof Response) {
         await writeWebResponse(res, customResponse);
         return;
@@ -11021,7 +11100,17 @@ function startServer() {
   const tcpServer = http.createServer(async (req, res) => {
     try {
       const request = await toWebRequest(req);
-      const customResponse = await handleCustomRoute(request);
+      // v1.0.1.2：custom routes 鉴权闸门（按命名空间前缀精确匹配，见 customRouteNeedsToken）。
+      // EventSource 的 GET（/api/rooms/:id/events 等）与 handleFetch 的免 token 路由不受影响。
+      const _crPath = new URL(request.url).pathname.replace(/^\/app\/[^/]+/, "") || "/";
+      let customResponse;
+      if (customRouteNeedsToken(request.method, _crPath) && !checkToken(request)) {
+        customResponse = new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      } else {
+        customResponse = await handleCustomRoute(request);
+      }
       if (customResponse instanceof Response) {
         await writeWebResponse(res, customResponse);
         return;

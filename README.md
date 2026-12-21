@@ -6,7 +6,7 @@
 
 Hermes Agent 是专为适配飞牛 NAS（fnOS）的 AI 助手应用，通过原生 `.fpk` 在应用中心部署。采用基于 **Node.js** 的 Monitor 服务进行进程管理，提供基于 Web 的控制面板用于配置和对话交互。
 
-> 本 fork 由 [veenyi](https://github.com/veenyi/fnos-hermes-agent) 维护，在 upstream Hermes Agent 0.20.0（Herald Release，2026-08-03）基础上针对 fnOS 做了基座适配、Dashboard 汉化、移动端优化、通讯平台集成和稳定性修复。
+> 本 fork 由 [HanYunChenLuo](https://github.com/HanYunChenLuo/fnos-hermes-agent) 维护，在 upstream Hermes Agent 0.20.0（Herald Release，2026-08-03）基础上针对 fnOS 做了基座适配、Dashboard 汉化、移动端优化、通讯平台集成和稳定性修复。
 >
 > 自 v0.20.0 起官方停止 PyPI wheel 分发（setup.py 构建守卫），本包改为随 FPK 内置完整 Hermes 源码（`app/hermes-src`），安装时通过 `uv pip install -e "hermes-src[all]"` editable 方式部署，并预构建 dashboard 前端（`hermes_cli/web_dist`）与 TUI bundle（`ui-tui/dist/entry.js`）。
 
@@ -242,7 +242,7 @@ Octop 式两级折叠（会话树→菜单栏）、手机端按钮精简、折�
 - **v0.19.1** — 修复扩展能力页点击无响应 + 长任务进度丢失。
 - **v0.19.0** — Hermes 0.19.0 升级 + LightAgent 集成 + 扩展能力可视化；移除 fnpack `--version` 检测。
 
-完整 Release 与下载地址：https://github.com/veenyi/fnos-hermes-agent/releases
+完整 Release 与下载地址：https://github.com/HanYunChenLuo/fnos-hermes-agent/releases
 
 ## 截图
 <img width="1098" height="832" alt="5ad86464b6910676a50ae202a0cdbd28" src="https://github.com/user-attachments/assets/fc1c7b48-77de-46bb-86d2-9d9e23e72398" />

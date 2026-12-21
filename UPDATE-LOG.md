@@ -5,6 +5,53 @@
 
 ---
 
+## v1.0.8（2026-12-21）
+
+- 上游 Hermes Agent 升级到 [v1.0.8](https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8)（2026-12-20 发布）。按版本绑定规则，fnOS 包版本同步为 `1.0.8`。
+- 同版随包携带 v1.0.1.2 期间的全部包内修复：会话焦点抢占修复链（loadSessions 收口 / 流式回调前台守卫与节点重绑定 / _msgState 按会话拆分 / 折叠状态重置）、安全加固（文件 API 路径约束 + token 闸门 + custom routes 前缀闸门 + 自动更新 URL 白名单与版本消毒）、UI 遗留 bug 修复（esc/jsq 转义、纠偏双流、圆桌流式状态等）与 siada-cli 交叉 review 的全部 P0/P1 修复。
+- 应用更新统一走 GitHub 仓库 `HanYunChenLuo/fnos-hermes-agent`（一键更新为主按钮，私有 NAS 中继移除，WebDAV 为自配 opt-in）；删除陈旧的 `hot-patch.json`。
+
+---
+
+## v1.0.1.2（2026-12-21）
+
+**修复「当前会话被后台运行的会话抢占切换」+ 并行多会话流式正确性**：
+
+- **`loadSessions` 刷新路径不再改写用户视图**（`app/ui/index.html`）：此前任何一个流式结束（包括后台会话）都会触发 `loadSessions()`，其兜底逻辑在 currentSession 缺失时静默切换到 `_sessions[0]`——而后台流式会话每次落盘都刷新 `updated_at` 永远排列表第一，即「被后台会话抢占切换」。现在：当前会话仍在列表时不动 currentSession、不重渲染 chatBody；会话消失（如另一窗口删除）时回退到仍打开的相邻标签而非最新会话；仅首屏加载（`loadSessions(true)`）才从最新会话兜底打开。
+- **`loadSessionMessages` / `pollSessionSync` 增加异步竞态守卫**：fetch 返回时校验 sid 是否仍为当前会话、是否已进入通道只读视图（`_channelViewActive`），杜绝旧响应覆盖用户正在看的内容（含微信/Telegram 通道会话视图被顶掉的问题）。
+- **后台流式回调不再写共享 DOM**（`doStream`）：流式消息节点带稳定唯一 id，回调经 `fgRebind()` 前台判定——后台时不再把当前会话的 DOM 写进后台会话的 `_chatHTML` 缓存（根治「串台」）、不再强滚用户正在读的视图、不再驱动共享生成状态条；切走→切回时按 id 重绑定节点，流式内容无缝续写（切回时跳过服务端拉取，避免打断续写）。圆桌（rtAgentSpeak/rtSummarize/停止/共识提前结束）同样加前台守卫，轮转业务不受影响。
+- **`_msgState` 全局单例拆分为按会话状态**（`_tabWs`/`_tabAbort`/`curStreaming()`）：修复后台会话流式时在当前会话发消息被误判为「纠偏 redirect」；关闭标签/停止按钮现在精确停止对应会话的连接；发送按钮状态按「当前会话是否流式」派生，并行多会话互不干扰。
+- **WS→SSE 降级顺序修复**：`doFallback` 先清理 WS 连接记录再降级，修复降级后停止按钮失效（原顺序会清掉 SSE 刚设置的 abort 句柄）。
+- **monitor 会话存储加固**（`app/server/monitor.js`）：`writeJSON` 改为原子写（.tmp + rename）；会话列表 TTL 重建时解析失败的文件保留旧缓存条目而非丢弃，消除会话从列表瞬时消失的隐患；`saveSession` 对带 `group` 标记的内部会话（群聊房间成员）不再写入主列表缓存，修复房间会话在列表中闪现又消失的抖动。
+- **安全加固（monitor 文件 API 与 custom routes）**：
+  - 文件 API 全部增加路径约束（相对路径锚定工作区、绝对路径折叠 `..` 后必须落在 DATA_DIR 内）——此前 `/api/files/read|write`、`DELETE /api/files` 接受任意绝对路径，经 fnOS 反代/Cloudflare 隧道暴露后等于任意文件读（含 `.env` 中的 API Key）、任意写、任意递归删除；
+  - `/api/files/read` 改为需 token（防 `.env` 等敏感文件免鉴权读取）；`/api/files/write`、`/api/files/mkdir`、`DELETE /api/files` 纳入 token 白名单（此前完全免鉴权），面板相应调用已补 `X-Monitor-Token`；
+  - custom routes（建房/发消息/装技能/通道扫码绑定/应用更新等 POST/PUT/DELETE）与 SSRF 代理 `/api/extensions/skills/remote`（服务端任意 URL fetch）纳入 token 闸门——此前 `handleCustomRoute` 在闸门之前分发，全部免鉴权。面板调用均走带 token 的 `api()`，EventSource 只读流不受影响。
+- **应用更新统一走 GitHub 仓库（HanYunChenLuo/fnos-hermes-agent）**：
+  - 更新页「⬇ 一键更新（自动下载安装）」升级为主按钮——从 GitHub Release 自动下载最新 `.fpk`、解包覆盖并自动重启，全程无需手动安装；「下载安装包 (.fpk)（手动）」降为次要兜底。
+  - 自动更新下载通道重构：移除旧版默认优先的**个人 NAS 中继**（OpenList/alist 分享直链，硬编码私有地址与分享码，不可作为公共分发通道）；GitHub 通道为默认（加速镜像 `HERMES_GHPROXY` 可配 → GitHub 直连兜底）；WebDAV/OpenList 保留为显式 opt-in（`HERMES_WD_BASE`/`HERMES_WD_PATH` 从 `data/.env` 读取，用户自配）。
+  - 仓库指向统一：`manifest` distributor/distributor_url、README 链接全部指向 `HanYunChenLuo/fnos-hermes-agent`（monitor 更新源默认值本就如此）。
+  - 删除仓库根目录陈旧的 `hot-patch.json`（v0.21.50 时代遗留；若被误传为 Release 资产会把用户 UI 热更回旧版）。
+- **UI 遗留 bug 修复**（`app/ui/index.html`）：
+  - **折叠消息跨会话串台**：`_foldedMsgs` 是全局单例，会话 A 折叠后切换到 B，B 再次折叠时会把 A 的消息拼接进 B 的折叠区，「查看更早」点击后 A 的消息被注入 B 的聊天窗。现在切换会话/全量重渲染时重置折叠状态，并清理快照中残留的折叠条。
+  - **`esc()` 补引号转义**：`esc` 大量用于 `title="..."` 属性和 `onclick` 内联字符串，此前双/单引号可逃逸属性与 JS 字符串（会话标题、专家名等可注入 HTML）。现与 `escapeHtml` 对齐。
+  - **新建会话丢快照**：newTab / Fork / 圆桌 / 专家 / 专家团 / 工作流等 10 处创建路径直接改写 `currentSession`，未保存旧会话 chatBody 快照，回切时视图落后。统一经 `snapshotCurrentBody()` 快照（通道只读视图期间不快照，防止通道内容写入普通会话缓存）。
+  - 删除当前会话后的回退不再静默跳到最新会话（与 loadSessions 行为对齐：回退相邻标签，无则空态）。
+  - 退出通道视图时若当前会话正在后台流式，跳过全量消息拉取（避免替换流式消息节点、打断续写）。
+- **交叉 review 修复（siada-cli review 发现，全部已验证并修复）**：
+  - **P0**：`writeJSON` 使用了未导入的 `renameSync`（此前 `fs` 导入列表中缺失，任何会话/配置写入都会抛 ReferenceError；顺带修复了隧道二进制下载处同款存量问题），已补导入。
+  - **鉴权闸门修正**：custom routes 的 token 闸门初版拦截了全部 POST/PUT/DELETE，会误伤群聊房间/工作流/配置同步的服务端内部调用（`POST /api/sessions`、`/api/chat/*` 等）。改为按 custom route 命名空间前缀精确匹配（`customRouteNeedsToken`），并覆盖带副作用的 GET（微信/Telegram/WhatsApp 扫码配对、SSRF 代理）；`/api/config/sync` 内部对 `/api/eval/smoke` 的裸调补发 token。
+  - **文件路径约束完善**：空路径 = 工作区根（修复文件管理器首屏空白）；`realpathSync` 解析符号链接（防「DATA_DIR 内符号链接指向外部」逃逸）；知识库 vault（`OBSIDIAN_VAULT_PATH` 可外置）纳入允许根；删除操作禁止以根目录为目标（防一键清空数据目录）。
+  - **检查更新路由修正**：删除 `custom_routes.js` 中的 `/api/app/update/check` 旧实现（取 releases 列表第一条 + `latest !== current` 判定，会把本地更新版本误判为可更新并降级安装），统一走 monitor 的实现（published_at 排序 + 严格版本比较）。
+  - **自动更新加固**：客户端传入的下载 URL 白名单限定为本仓库 GitHub Release 资产；version 拼入 shell/SQL 前白名单消毒；模块级并发锁 + 唯一临时路径；解包失败自动拉回已停止的服务（此前失败即停留在停止态）；未配置 `HERMES_WD_BASE` 时不再显示 WebDAV 通道按钮。
+  - **UI 并发流式修正**：纠偏（redirect）同会话双流——每流带 owner 标记，收尾只清自己的连接/中断句柄，旧流 `onDone` 不再清除新流的流式标记（流序号）；`loadSessionMessages` 响应落地时若本会话已开始新一轮流式则丢弃（防覆盖新流式节点）；关闭/删除标签后的回退统一走 `switchTab`（正确处理流式会话恢复）。
+  - **圆桌流式状态接入**：圆桌此前不设置 `_tabStreaming`，停止按钮在圆桌期间形同虚设；现已接入（手动停止/总结完成/出错时清除），轮次分隔线与发言状态提示在前台守卫覆盖范围。
+  - **内联 onclick 转义修正**：`esc()` 补引号转义后，存量 `esc(x).replace(/'/g,"\\'")` 顺序颠倒失效（带单引号的文件名会打断文件管理器/知识库的内联处理器），统一改为 `esc(jsq(x))`（先 JS 转义再 HTML 属性转义，16 处）。
+  - 其余：后台流式不再误停当前会话的语音朗读；工具卡切回时优先复用同 `data-tid` 的快照副本（防同屏重复卡片）；`loadSessions` 清空 currentSession 时给出空态提示。
+- 本版仅含包内变更，Hermes 核心保持 `1.0.1`；按版本规则 manifest 递增为 `1.0.1.2`。
+
+---
+
 ## v1.0.1.1（2026-12-12）
 
 **OpenCode Go 原生 Provider + Gateway 重启期间的请求恢复**：
@@ -59,8 +106,8 @@
 - **排查结论**：所有 GitHub 发布包（v0.21.85~148 抽查）经全量解包扫描**均不含**「开发者昵称」/密码等个人信息；init/ 记忆模板自 v0.21.101 起为干净空白模板。真正风险点已逐一清除：
 - **① 源目录工作记忆 WORK-MEMORY.md（含开发者密码/IP/路径）**：已移出源目录（备份在工作区 .trash），加入 .gitignore，并重写 git 历史按内容清除（含 NAS SSH 密码的所有文件版本 + 含「开发者昵称」的 v0.21.86 init 模板版本 + sync-fpk-webdav.sh 旧版硬编码密码全部从历史删除）
 - **② 旧打包缓存 init-pack.tgz（含修复前的开发者昵称模板）**：已隔离，加入 .gitignore，历史清除
-- **③ hermes-src 混入的开发调试脚本 conn-mscope.cjs（硬编码 C:\Users\veenyi 路径 + 用户名）**：已从包源移除
-- **④ build-slim.sh 隐私兜底**：robocopy 排除 WORK-MEMORY.md/init-pack.tgz/_restore021/*.bak，并在打包副本内二次扫描删除含 NAS SSH 密码 / 「开发者昵称」/ `C:\Users\veenyi` 路径的文件——**任何混入都会在打包时被清除，绝不进 FPK**
+- **③ hermes-src 混入的开发调试脚本 conn-mscope.cjs（硬编码旧维护者的 Windows 用户目录路径 + 用户名）**：已从包源移除
+- **④ build-slim.sh 隐私兜底**：robocopy 排除 WORK-MEMORY.md/init-pack.tgz/_restore021/*.bak，并在打包副本内二次扫描删除含 NAS SSH 密码 / 「开发者昵称」/ 旧维护者 Windows 用户目录路径的文件——**任何混入都会在打包时被清除，绝不进 FPK**（注：历史条目原引用的具体路径字面量已改写——它会被隐私清除规则命中，导致本更新记录整个被排除出 FPK，破坏更新页「本次更新说明」）
 - **⑤ 使用提醒（重要）**：GitHub 仓库历史此前为公开（5 个 fork），已 clone 者仍可能持有旧历史副本——**请立即修改 NAS（249/254/102）SSH 密码**，泄露的密码不可撤回
 
 ---

@@ -122,9 +122,14 @@ echo "===== [1b] ICON.PNG 兜底 + pyproject 版本注入：0.0.0 占位 → ${H
 # git 只跟踪小写 icon.png 而 manifest 引用 ICON.PNG；大小写不敏感文件系统（darwin/Windows）
 # 两者同文件、-e 判断自动跳过，大小写敏感文件系统（Linux CI）补大写副本
 if [ ! -e "$DST/ICON.PNG" ]; then cp "$DST/icon.png" "$DST/ICON.PNG"; fi
-# PyPI 撤回了 PyAV 18.1.0，使用修复版并保持上游 faster-whisper 所需的 18.x API。
+# UPDATE-LOG.md 随 app/ 进 app.tgz：monitor /api/app/changelog 读 ${APP_DIR}/UPDATE-LOG.md，
+# fnOS 安装时把 app.tgz 解压到 APP_DIR——此前该文件从未进包，「本次更新说明」功能在真机上一直为空
+if [ -f "$DST/UPDATE-LOG.md" ]; then cp "$DST/UPDATE-LOG.md" "$DST/app/UPDATE-LOG.md"; fi
+# pyproject 版本注入：上游 version 字段取值不固定（v0.22.5–v1.0.1 为发布期占位 "0.0.0"，
+# v1.0.8 tag 实测为滞后的 "1.0.6"）——统一按行首 version 改写为实际版本号，
+# 否则 editable 安装后 `uv pip show` 报占位/滞后版本，install_callback 的版本比较/升级去重失效
 sed "${SED_I[@]}" \
-    -e "s/^version = \"0.0.0\"/version = \"${HERMES_VER}\"/" \
+    -E -e "s/^version = \"[^\"]*\"/version = \"${HERMES_VER}\"/" \
     -e 's/"av==18\.1\.0;/"av==18.1.1;/' \
     "$DST/app/hermes-src/pyproject.toml"
 (
