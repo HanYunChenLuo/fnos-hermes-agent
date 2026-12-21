@@ -5071,6 +5071,18 @@ async function handleFetch(req) {
         execSync(`sudo -n chown -R ${_owner} ${VAR_DIR} 2>/dev/null; chmod -R 750 ${VAR_DIR} 2>/dev/null; true`, { timeout: 60000 });
         log(`[app-update] 权限修复完成（${_owner}，对齐 upgrade_callback / TRIM_APP_STATUS=UPGRADE）`);
       } catch (e) { log(`[app-update] 权限修复异常（继续自重启）: ${e.message}`); }
+      // ── v1.0.1.2：后台依赖收敛——解包只更新了代码（editable 立即生效），venv 依赖仍是旧版本，
+      // 新增 import 可能使网关启动失败。detached 拉起 refresh-runtime.sh 后台升级依赖（不阻塞重启），
+      // 期间网关若启动失败由看门狗重试，依赖就绪后自动收敛；包内重建版（依赖未变）脚本秒级自检退出。
+      try {
+        const _rr = `${APP_DIR}/config/bootstrap/refresh-runtime.sh`;
+        if (existsSync(_rr)) {
+          spawn("/bin/sh", [_rr, APP_DIR, DATA_DIR, VAR_DIR], { detached: true, stdio: "ignore" }).unref();
+          log("[app-update] 后台依赖刷新已启动（refresh-runtime.sh，非阻塞）");
+        } else {
+          log("[app-update] 未找到 refresh-runtime.sh，跳过依赖收敛（旧包升级路径）");
+        }
+      } catch (e) { log(`[app-update] 依赖刷新启动失败（不阻塞更新）: ${e.message}`); }
       // monitor 安全自重启：spawn 延迟拉起启动脚本（完整 env），随后本进程退出；
       // 优先 start-monitor.sh（部分机器手动固化）；缺失时 fallback 到 fnOS 标准 cmd/main start
       // （main 需显式传 TRIM_APPDEST=target——其脚本内 fallback 是壳目录，无 env 时会找不到 monitor.js）

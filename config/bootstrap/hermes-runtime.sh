@@ -61,13 +61,27 @@ for requirement in config.get("tool", {}).get("uv", {}).get("override-dependenci
         package=( "hermes-agent[all,voice]==${HERMES_VERSION}" )
     fi
 
+    # v1.0.1.2 速度优化①：offline 优先——同版本重装/包内重建（依赖未变）时 uv 缓存全命中，
+    # 秒级完成、零网络请求；未命中立即失败（uv --offline 不发起任何网络请求）再走在线镜像。
+    # 此前包内重建版（如 1.0.8 → 1.0.8.1）也要全量访问镜像索引校验元数据，弱网下非常慢。
+    log_msg "Installing Hermes ${HERMES_VERSION} (offline cache first)"
+    if UV_HTTP_TIMEOUT=120 env -u PYTHONPATH "${UV}" pip install --offline \
+        --python "${VENV_DIR}/bin/python3" "${package[@]}" >>"${LOG_FILE}" 2>&1 &&
+            hermes_runtime_matches; then
+        log_msg "Hermes ${HERMES_VERSION} runtime verified (offline cache hit)"
+        return 0
+    fi
+    log_msg "offline install not satisfied, falling back to mirrors"
+
+    # v1.0.1.2 速度优化②：镜像顺序调整——阿里云/清华提前（国内实测快），pypi.org 兜底；
+    # UV_HTTP_TIMEOUT=120：弱网/大 wheel 下默认 30s 超时易中断重来
     for index in \
-        https://pypi.org/simple \
         https://mirrors.aliyun.com/pypi/simple/ \
-        https://pypi.tuna.tsinghua.edu.cn/simple
+        https://pypi.tuna.tsinghua.edu.cn/simple \
+        https://pypi.org/simple
     do
         log_msg "Installing Hermes ${HERMES_VERSION} via ${index}"
-        if UV_INDEX_URL="${index}" env -u PYTHONPATH "${UV}" pip install \
+        if UV_INDEX_URL="${index}" UV_HTTP_TIMEOUT=120 env -u PYTHONPATH "${UV}" pip install \
             --python "${VENV_DIR}/bin/python3" "${package[@]}" >>"${LOG_FILE}" 2>&1 &&
             hermes_runtime_matches; then
             log_msg "Hermes ${HERMES_VERSION} runtime verified"

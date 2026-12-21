@@ -247,7 +247,13 @@ if [ -n "${TRIM_USERNAME}" ]; then
     else
         log_msg "chmod 775 ${APP_DIR} → FAILED (exit=$?)"
     fi
-    if chown -R "${TRIM_USERNAME}:${TRIM_USERNAME}" "${DATA_DIR}" 2>>"${LOG_FILE}"; then
+    # v1.0.1.2 速度优化③：DATA_DIR 含 venv（数万小文件），顶层与 venv 属主本就正确时
+    # 跳过全量 chown -R 遍历（慢存储上可省 1-2 分钟）；属主漂移时仍全量修复
+    _dd_owner="$(stat -c '%U' "${DATA_DIR}" 2>/dev/null || true)"
+    _venv_owner="$(stat -c '%U' "${VENV_DIR}" 2>/dev/null || true)"
+    if [ "${_dd_owner}" = "${TRIM_USERNAME}" ] && [ "${_venv_owner}" = "${TRIM_USERNAME}" ]; then
+        log_msg "DATA_DIR/venv owner already ${TRIM_USERNAME}, skip recursive chown (speed up)"
+    elif chown -R "${TRIM_USERNAME}:${TRIM_USERNAME}" "${DATA_DIR}" 2>>"${LOG_FILE}"; then
         log_msg "chown -R ${TRIM_USERNAME}:${TRIM_USERNAME} ${DATA_DIR} → OK"
     else
         log_msg "chown -R ${TRIM_USERNAME}:${TRIM_USERNAME} ${DATA_DIR} → FAILED (exit=$?)"
