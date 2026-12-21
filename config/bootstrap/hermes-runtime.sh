@@ -71,7 +71,46 @@ for requirement in config.get("tool", {}).get("uv", {}).get("override-dependenci
         log_msg "Hermes ${HERMES_VERSION} runtime verified (offline cache hit)"
         return 0
     fi
-    log_msg "offline install not satisfied, falling back to mirrors"
+    log_msg "offline install not satisfied, trying wheels delta"
+
+    # v1.0.1.2 速度优化③：差分 wheel 包——从 GitHub Release 拉「上一核心版本 → 本版本」的
+    # 新增/变更 wheel，本地 --find-links + --offline 安装（单文件下载走 CDN/加速镜像通道，
+    # 远快于逐包访问 PyPI 镜像）。基准不匹配（设备跳版本/资产缺失/缺 wheel）时安装或校验
+    # 失败，自动回退在线镜像（全量始终走阿里云/清华源）。依赖未变更时 CI 不产出差分包，
+    # 此处 404 直接跳过。
+    delta_dir=""
+    _gh_repo="${GITHUB_REPO:-HanYunChenLuo/fnos-hermes-agent}"
+    _asset="wheels-delta-v${HERMES_VERSION}.tar.gz"
+    for _dl in \
+        "https://ghproxy.net/https://github.com/${_gh_repo}/releases/latest/download/${_asset}" \
+        "https://github.com/${_gh_repo}/releases/latest/download/${_asset}"
+    do
+        _tmp_delta="$(mktemp -d "${DATA_DIR}/wheels-delta.XXXXXX")" || break
+        log_msg "downloading wheels delta: ${_dl}"
+        if curl -fL --retry 2 --connect-timeout 15 --max-time 600 \
+                -o "${_tmp_delta}/delta.tar.gz" "${_dl}" >>"${LOG_FILE}" 2>&1 \
+            && tar tzf "${_tmp_delta}/delta.tar.gz" >/dev/null 2>&1 \
+            && mkdir -p "${_tmp_delta}/wheels" \
+            && tar xzf "${_tmp_delta}/delta.tar.gz" -C "${_tmp_delta}/wheels" >>"${LOG_FILE}" 2>&1; then
+            delta_dir="${_tmp_delta}/wheels"
+            break
+        fi
+        rm -rf "${_tmp_delta}"
+    done
+    if [ -n "${delta_dir}" ]; then
+        log_msg "Installing Hermes ${HERMES_VERSION} from wheels delta ($(ls "${delta_dir}" | wc -l) wheels)"
+        if env -u PYTHONPATH "${UV}" pip install --offline --find-links "${delta_dir}" \
+            --python "${VENV_DIR}/bin/python3" "${package[@]}" >>"${LOG_FILE}" 2>&1 \
+            && hermes_runtime_matches; then
+            log_msg "Hermes ${HERMES_VERSION} runtime verified (wheels delta)"
+            rm -rf "${delta_dir%/wheels}" 2>/dev/null
+            return 0
+        fi
+        log_msg "wheels delta not sufficient (base mismatch or missing wheels), falling back to mirrors"
+        rm -rf "${delta_dir%/wheels}" 2>/dev/null
+    else
+        log_msg "wheels delta unavailable (404 or network), falling back to mirrors"
+    fi
 
     # v1.0.1.2 速度优化②：镜像顺序调整——阿里云/清华提前（国内实测快），pypi.org 兜底；
     # UV_HTTP_TIMEOUT=120：弱网/大 wheel 下默认 30s 超时易中断重来

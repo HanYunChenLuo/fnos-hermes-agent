@@ -125,6 +125,28 @@ jobs:
           echo "Draft Release 已创建"
           echo "release_url=https://github.com/${{ github.repository }}/releases/tag/$RELEASE_TAG" >> $GITHUB_OUTPUT
 
+      # 9b. 差分 wheel 包：deps(上一核心版本) → deps(本核心版本) 的新增/变更 wheel
+      #     （双架构 cp3.14；依赖未变更时脚本自动跳过，不产出资产）
+      - name: Build wheels delta
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash build-wheels-delta.sh
+
+      - name: Upload wheels delta to release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          HERMES_VER="$(grep '^HERMES_VERSION=' config/bootstrap/hermes-version.env | cut -d= -f2)"
+          ASSET="wheels-delta-v${HERMES_VER}.tar.gz"
+          if [ -f "$ASSET" ]; then
+            gh release upload "v${{ steps.target_version.outputs.target_version }}" "$ASSET" --clobber
+            echo "delta asset uploaded: $ASSET ($(du -h "$ASSET" | cut -f1))"
+          else
+            echo "no delta asset produced (deps unchanged or base undeterminable), skipping upload"
+          fi
+
       # 10. 构建摘要
       - name: Build Summary
         run: |
